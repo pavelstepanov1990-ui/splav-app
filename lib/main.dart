@@ -1912,7 +1912,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     await _chat.open(group.code, me);
     if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => ChatPage(chat: _chat, groupName: group.name),
+      builder: (_) => ChatPage(chat: _chat, groupName: group.name, isLeader: _isLeader),
     ));
   }
 

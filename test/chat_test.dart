@@ -20,9 +20,17 @@ class FakeServer {
   int sends = 0;
   final uploads = <String, int>{};
   int tickets = 0;
+  final deletedIds = <int>{};
+  final deletedFiles = <String>[];
 
   MockClient get client => MockClient((req) async {
         if (!online) throw http.ClientException('no signal');
+        if (req.method == 'DELETE') {
+          final path = req.url.path.split('/storage/v1/object/trip-media/').last;
+          deletedFiles.add(path);
+          uploads.remove(path);
+          return http.Response('{}', 200);
+        }
         if (req.url.path.contains('/storage/v1/object/trip-media/')) {
           final path = req.url.path.split('/storage/v1/object/trip-media/').last;
           if (uploads.containsKey(path)) return http.Response('{"error":"Duplicate","message":"The resource already exists"}', 409);
@@ -50,8 +58,20 @@ class FakeServer {
           rows.add(row);
           return _json(row);
         }
+        if (req.url.path.endsWith('trip_delete_message')) {
+          final id = body['p_message_id'] as int;
+          final row = rows.firstWhere((r) => r['id'] == id);
+          if (row['member_id'] != body['p_member_id'] && body['p_member_id'] != 'LEADER') {
+            return http.Response('{"message":"not allowed to delete"}', 403);
+          }
+          deletedIds.add(id);
+          return _json({'path': (row['media'] as Map?)?['path']});
+        }
+        if (req.url.path.endsWith('trip_deleted_messages')) {
+          return _json({'ids': deletedIds.toList(), 'server_time': '2027-01-20T12:00:00Z'});
+        }
         final after = body['p_after_id'] as int;
-        return _json(rows.where((r) => (r['id'] as int) > after).toList());
+        return _json(rows.where((r) => (r['id'] as int) > after && !deletedIds.contains(r['id'])).toList());
       });
 
   void othersWrite(String text) => rows.add({
@@ -116,6 +136,61 @@ void main() {
     await chat.open('ABC234', _me);
     await chat.sendMedia(await photo(1000), MediaKind.photo);
     expect(chat.messages.single.pending, isFalse);
+  });
+
+  test('deleting own photo removes it everywhere and frees the file', () async {
+    final server = FakeServer();
+    final dir = Directory('${tmp.path}/media');
+    final chat = GroupChat(api(server), mediaDir: () async => dir);
+    await chat.open('ABC234', _me);
+    await chat.sendMedia(await photo(1000), MediaKind.photo);
+    final sent = chat.messages.single;
+    expect(chat.canDelete(sent, isLeader: false), isTrue);
+
+    const other = Identity(memberId: 'M2', token: 'm', name: 'Вася');
+    final theirs = GroupChat(api(server), mediaDir: () async => Directory('${tmp.path}/other'));
+    await theirs.open('ABC234', other);
+    await theirs.sync();
+    expect(theirs.messages, hasLength(1));
+    expect(theirs.canDelete(theirs.messages.single, isLeader: false), isFalse);
+
+    await chat.delete(sent);
+    expect(chat.messages, isEmpty);
+    expect(server.deletedFiles, ['ABC234/file1.jpg']);
+    expect(await dir.list().length, 0);
+
+    await theirs.sync();
+    expect(theirs.messages, isEmpty);
+  });
+
+  test('deleting with no signal: gone here now, on the server later', () async {
+    final server = FakeServer();
+    final chat = GroupChat(api(server), mediaDir: () async => Directory('${tmp.path}/media'));
+    await chat.open('ABC234', _me);
+    await chat.send('лишнее');
+    server.online = false;
+    await chat.delete(chat.messages.single);
+    expect(chat.messages, isEmpty);
+    expect(server.deletedIds, isEmpty);
+
+    final again = GroupChat(api(server), mediaDir: () async => Directory('${tmp.path}/media'));
+    await again.open('ABC234', _me);
+    server.online = true;
+    await again.sync();
+    expect(server.deletedIds, {1});
+    expect(again.messages, isEmpty);
+  });
+
+  test('the leader can delete anyone', () async {
+    final server = FakeServer()..othersWrite('реклама');
+    const leader = Identity(memberId: 'LEADER', token: 'l', name: 'Гид');
+    final chat = GroupChat(api(server), mediaDir: () async => Directory('${tmp.path}/media'));
+    await chat.open('ABC234', leader);
+    await chat.sync();
+    final m = chat.messages.single;
+    expect(chat.canDelete(m, isLeader: true), isTrue);
+    await chat.delete(m);
+    expect(server.deletedIds, {1});
   });
 
   test('too big or too long video is refused before queueing', () async {

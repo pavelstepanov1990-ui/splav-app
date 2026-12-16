@@ -374,6 +374,41 @@ class GroupApi {
     throw GroupException(_explain(body));
   }
 
+  /// Deletes a chat message (own, or any for the leader). Returns the path
+  /// of its file on the server, if it had one, to be removed with [deleteMedia].
+  Future<String?> deleteMessage(String code, String memberId, String token, int messageId) async {
+    final j = await _rpc('trip_delete_message', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_message_id': messageId,
+    });
+    return (j as Map<String, dynamic>?)?['path'] as String?;
+  }
+
+  /// Ids of messages deleted since [since] (server time), and the server
+  /// time to ask from next.
+  Future<(List<int>, String)> deletedMessages(String code, String memberId, String token, String? since) async {
+    final j = await _rpc('trip_deleted_messages', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_since': since,
+    }) as Map<String, dynamic>;
+    return ([for (final id in j['ids'] as List? ?? const []) (id as num).toInt()], j['server_time'] as String);
+  }
+
+  /// Removes the file of a deleted message from the server.
+  Future<void> deleteMedia(String path) async {
+    if (!isConfigured) throw GroupException('Групповой режим ещё не подключён к серверу');
+    final response = await _client
+        .delete(Uri.parse('$_url/storage/v1/object/$kMediaBucket/$path'), headers: await _headers('application/json'))
+        .timeout(const Duration(seconds: 20));
+    // 404/400 "not found": already gone.
+    if (response.statusCode < 300 || response.statusCode == 404 || response.statusCode == 400) return;
+    throw GroupException(_explain(utf8.decode(response.bodyBytes)));
+  }
+
   /// Link to a photo or video of the group.
   String mediaUrl(String path) => '$_url/storage/v1/object/public/$kMediaBucket/$path';
 
@@ -428,7 +463,10 @@ class GroupApi {
     if (body.contains('not a member')) return 'Ты больше не в этой группе';
     if (body.contains('only the leader can change the route')) return 'Маршрут меняет только ведущий';
     if (body.contains('only the leader')) return 'Группу меняет только ведущий';
+    if (body.contains('not allowed to delete')) return 'Удалять можно свои сообщения, ведущий — любые';
     if (body.contains('trip_send_message') ||
+        body.contains('trip_delete_message') ||
+        body.contains('trip_deleted_messages') ||
         body.contains('trip_messages_since') ||
         body.contains('trip_media_ticket') ||
         body.contains('p_media')) {

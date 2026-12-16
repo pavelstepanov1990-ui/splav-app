@@ -153,9 +153,26 @@ class ChatMessage {
 /// Chat of one group, kept on the phone: received messages and the ones
 /// still waiting for a signal.
 class ChatState {
-  ChatState({List<ChatMessage>? received, List<ChatMessage>? outbox, this.lastReadId = 0})
-      : received = received ?? [],
-        outbox = outbox ?? [];
+  ChatState({
+    List<ChatMessage>? received,
+    List<ChatMessage>? outbox,
+    this.lastReadId = 0,
+    List<int>? toDelete,
+    List<String>? filesToDelete,
+    this.deletedSince,
+  })  : received = received ?? [],
+        outbox = outbox ?? [],
+        toDelete = toDelete ?? [],
+        filesToDelete = filesToDelete ?? [];
+
+  /// Messages this phone deleted while offline: to tell the server.
+  final List<int> toDelete;
+
+  /// Server files of deleted messages still to remove from storage.
+  final List<String> filesToDelete;
+
+  /// Server time of the last check for messages others deleted.
+  String? deletedSince;
 
   /// Kept on the phone per group.
   static const maxKept = 500;
@@ -171,12 +188,21 @@ class ChatState {
 
   int unreadFrom(String myId) => received.where((m) => m.id! > lastReadId && m.memberId != myId).length;
 
+  /// Drops messages deleted on the server. Returns the removed ones.
+  List<ChatMessage> removeIds(Iterable<int> ids) {
+    final set = ids.toSet();
+    final gone = received.where((m) => set.contains(m.id)).toList();
+    received.removeWhere((m) => set.contains(m.id));
+    return gone;
+  }
+
   /// Adds messages from the server, drops their copies from the outbox.
   void addReceived(List<ChatMessage> messages) {
     final known = {for (final m in received) m.id};
     final local = {for (final m in outbox) m.clientId: m};
+    final deleting = toDelete.toSet();
     for (final m in messages) {
-      if (m.id == null || known.contains(m.id)) continue;
+      if (m.id == null || known.contains(m.id) || deleting.contains(m.id)) continue;
       final own = local[m.clientId];
       received.add(own == null ? m : m.withLocalFileOf(own));
       known.add(m.id);
@@ -191,12 +217,18 @@ class ChatState {
         'received': [for (final m in received) m.toJson()],
         'outbox': [for (final m in outbox) m.toJson()],
         'last_read': lastReadId,
+        'to_delete': toDelete,
+        'files_to_delete': filesToDelete,
+        'deleted_since': deletedSince,
       };
 
   factory ChatState.fromJson(Map<String, dynamic> j) => ChatState(
         received: [for (final m in j['received'] as List? ?? const []) ChatMessage.fromJson(m as Map<String, dynamic>)],
         outbox: [for (final m in j['outbox'] as List? ?? const []) ChatMessage.fromJson(m as Map<String, dynamic>)],
         lastReadId: (j['last_read'] as num?)?.toInt() ?? 0,
+        toDelete: [for (final id in j['to_delete'] as List? ?? const []) (id as num).toInt()],
+        filesToDelete: [for (final p in j['files_to_delete'] as List? ?? const []) p as String],
+        deletedSince: j['deleted_since'] as String?,
       );
 }
 
@@ -354,6 +386,35 @@ class GroupChat extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Can this phone delete [m] (own message, or any for the leader)?
+  bool canDelete(ChatMessage m, {required bool isLeader}) => m.memberId == myId || isLeader;
+
+  /// Deletes a sent message for everyone: its text, photo or video. Without
+  /// a signal it disappears here at once and from the others later.
+  Future<void> delete(ChatMessage m) async {
+    if (m.pending) {
+      await cancel(m);
+      return;
+    }
+    final id = m.id!;
+    _state.removeIds([id]);
+    if (!_state.toDelete.contains(id)) _state.toDelete.add(id);
+    await _deleteLocal(m);
+    await _save();
+    notifyListeners();
+    await sync();
+  }
+
+  Future<void> _deleteLocal(ChatMessage m) async {
+    final media = m.media;
+    if (media == null) return;
+    try {
+      await (await localFile(media))?.delete();
+    } on Object {
+      // Already gone.
+    }
+  }
+
   /// Everything shown counts as read.
   Future<void> markRead() async {
     if (_state.lastReadId == _state.lastId) return;
@@ -370,6 +431,22 @@ class GroupChat extends ChangeNotifier {
     if (code == null || me == null || _syncing || !_api.isConfigured) return false;
     _syncing = true;
     try {
+      for (final id in List.of(_state.toDelete)) {
+        try {
+          final path = await _api.deleteMessage(code, me.memberId, me.token, id);
+          if (path != null && !_state.filesToDelete.contains(path)) _state.filesToDelete.add(path);
+        } on GroupException catch (e) {
+          // Not allowed (someone else's message): show it again on next fetch.
+          note = e.message;
+        }
+        _state.toDelete.remove(id);
+        await _save();
+      }
+      for (final path in List.of(_state.filesToDelete)) {
+        await _api.deleteMedia(path);
+        _state.filesToDelete.remove(path);
+        await _save();
+      }
       for (final m in List.of(_state.outbox)) {
         final media = m.media;
         if (media != null) {
@@ -405,6 +482,12 @@ class GroupChat extends ChangeNotifier {
         _state.addReceived([for (final r in rows) ChatMessage.fromJson(r)]);
         if (rows.length < 200) break;
       }
+      final (deleted, serverTime) = await _api.deletedMessages(code, me.memberId, me.token, _state.deletedSince);
+      if (_code != code) return false;
+      for (final m in _state.removeIds(deleted)) {
+        await _deleteLocal(m);
+      }
+      _state.deletedSince = serverTime;
       note = null;
       await _save();
       notifyListeners();

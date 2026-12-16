@@ -1,4 +1,4 @@
--- Чат в группе: текст, фото и короткие видео.
+-- Чат в группе: текст, фото и короткие видео, удаление сообщений.
 -- Как применить: Supabase → проект → SQL Editor → New query →
 -- вставить весь этот файл → Run. Сначала schema.sql (и остальные файлы).
 -- Повторный запуск безопасен.
@@ -21,8 +21,13 @@ create table if not exists public.trip_messages (
 
 -- Фото или видео: {"path", "kind": "photo"|"video", "bytes", "duration_ms"}.
 alter table public.trip_messages add column if not exists media jsonb;
+-- Удалённое сообщение: текст и файл стёрты, остаётся отметка, чтобы
+-- телефоны участников тоже убрали его у себя.
+alter table public.trip_messages add column if not exists deleted_at timestamptz;
 
 create index if not exists trip_messages_group_id on public.trip_messages (group_code, id);
+create index if not exists trip_messages_group_deleted on public.trip_messages (group_code, deleted_at)
+  where deleted_at is not null;
 
 alter table public.trip_messages enable row level security;
 
@@ -72,6 +77,28 @@ create or replace function public.trip_media_allowed(p_name text)
 returns boolean language sql stable security definer set search_path = public as $$
   select exists (select 1 from trip_media_tickets where path = p_name and expires_at > now());
 $$;
+
+-- Файлы удалённых сообщений: телефон стирает их из хранилища.
+create table if not exists public.trip_media_trash (
+  path        text primary key,
+  group_code  text not null,
+  deleted_at  timestamptz not null default now()
+);
+alter table public.trip_media_trash enable row level security;
+
+create or replace function public.trip_media_deletable(p_name text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from trip_media_trash where path = p_name);
+$$;
+
+drop policy if exists "trip media: see trash" on storage.objects;
+create policy "trip media: see trash" on storage.objects
+  for select to anon, authenticated
+  using (bucket_id = 'trip-media' and public.trip_media_deletable(name));
+drop policy if exists "trip media: delete trash" on storage.objects;
+create policy "trip media: delete trash" on storage.objects
+  for delete to anon, authenticated
+  using (bucket_id = 'trip-media' and public.trip_media_deletable(name));
 
 drop policy if exists "trip media: upload by ticket" on storage.objects;
 create policy "trip media: upload by ticket" on storage.objects
@@ -134,13 +161,57 @@ begin
         'created_at', t.created_at, 'written_at', t.written_at) order by t.id)
     from (
       select * from trip_messages
-      where group_code = upper(p_code) and id > coalesce(p_after_id, 0)
+      where group_code = upper(p_code) and id > coalesce(p_after_id, 0) and deleted_at is null
       order by id
       limit least(greatest(coalesce(p_limit, 200), 1), 500)
     ) t), '[]'::jsonb);
 end $$;
 
 revoke all on table public.trip_messages from anon, authenticated;
+-- Удалить сообщение: своё, или любое, если ты ведущий. Возвращает путь
+-- файла (если был), чтобы телефон стёр его из хранилища.
+create or replace function public.trip_delete_message(
+  p_code text, p_member_id text, p_token text, p_message_id bigint)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  v_code text := upper(p_code);
+  v_msg  trip_messages;
+begin
+  perform _trip_check(v_code, p_member_id, p_token);
+  select * into v_msg from trip_messages where id = p_message_id and group_code = v_code;
+  if not found then
+    return jsonb_build_object('path', null);
+  end if;
+  if v_msg.member_id <> p_member_id
+     and not exists (select 1 from trip_groups where code = v_code and leader_id = p_member_id) then
+    raise exception 'not allowed to delete' using errcode = '42501';
+  end if;
+  if v_msg.media ? 'path' and v_msg.media->>'path' is not null then
+    insert into trip_media_trash (path, group_code) values (v_msg.media->>'path', v_code)
+      on conflict (path) do nothing;
+  end if;
+  update trip_messages set body = '', media = null, deleted_at = coalesce(deleted_at, now())
+    where id = v_msg.id;
+  return jsonb_build_object('path', v_msg.media->>'path');
+end $$;
+
+-- Какие сообщения удалены после p_since (null: все).
+create or replace function public.trip_deleted_messages(
+  p_code text, p_member_id text, p_token text, p_since timestamptz default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform _trip_check(p_code, p_member_id, p_token);
+  return jsonb_build_object(
+    'server_time', now(),
+    'ids', coalesce((select jsonb_agg(id) from trip_messages
+                     where group_code = upper(p_code) and deleted_at is not null
+                       and (p_since is null or deleted_at >= p_since)), '[]'::jsonb));
+end $$;
+
+revoke all on table public.trip_media_trash from anon, authenticated;
+grant execute on function public.trip_delete_message(text, text, text, bigint) to anon, authenticated;
+grant execute on function public.trip_deleted_messages(text, text, text, timestamptz) to anon, authenticated;
+grant execute on function public.trip_media_deletable(text) to anon, authenticated;
 revoke all on table public.trip_media_tickets from anon, authenticated;
 grant execute on function public.trip_send_message(text, text, text, text, text, timestamptz, jsonb) to anon, authenticated;
 grant execute on function public.trip_media_ticket(text, text, text, text) to anon, authenticated;

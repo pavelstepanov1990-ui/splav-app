@@ -10,10 +10,13 @@ import 'trip_stats.dart';
 
 /// The chat screen of the open group.
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, required this.chat, required this.groupName});
+  const ChatPage({super.key, required this.chat, required this.groupName, this.isLeader = false});
 
   final GroupChat chat;
   final String groupName;
+
+  /// The leader can delete anyone's messages.
+  final bool isLeader;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -182,7 +185,11 @@ class _ChatPageState extends State<ChatPage> {
                         return Align(
                           alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
                           child: GestureDetector(
-                            onLongPress: m.pending ? () => _askCancel(m) : null,
+                            onLongPress: m.pending
+                                ? () => _askCancel(m)
+                                : chat.canDelete(m, isLeader: widget.isLeader)
+                                    ? () => _askDelete(m)
+                                    : null,
                             child: Container(
                               constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
                               margin: const EdgeInsets.symmetric(vertical: 3),
@@ -253,6 +260,32 @@ class _ChatPageState extends State<ChatPage> {
     final now = DateTime.now();
     if (l.year == now.year && l.month == now.month && l.day == now.day) return '';
     return ', ${l.day.toString().padLeft(2, '0')}.${l.month.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _askDelete(ChatMessage m) async {
+    final mine = m.memberId == widget.chat.myId;
+    final what = m.media == null
+        ? 'сообщение'
+        : m.media!.kind == MediaKind.video
+            ? 'видео'
+            : 'фото';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(mine ? 'Удалить $what у всех?' : 'Удалить $what от ${m.name} у всех?'),
+        content: const Text('Оно пропадёт у всех участников группы, файл сотрётся с сервера. '
+            'Без сети пропадёт здесь сразу, у остальных — когда появится связь.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Удалить'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await widget.chat.delete(m);
   }
 
   Future<void> _askCancel(ChatMessage m) async {
