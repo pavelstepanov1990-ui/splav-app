@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' show Point;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -8,10 +9,31 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'src/brouter.dart';
 import 'src/geo.dart';
+import 'src/group_api.dart';
+import 'src/group_store.dart';
 import 'src/route_store.dart';
+import 'src/trip_stats.dart';
 
 /// Free OpenStreetMap vector style, no API key, allowed to be stored offline.
 const String kMapStyle = 'https://tiles.openfreemap.org/styles/liberty';
+
+/// Colours for group members on the map and in the list.
+const List<Color> kMemberColors = [
+  Color(0xFF7C3AED),
+  Color(0xFFEA580C),
+  Color(0xFF0891B2),
+  Color(0xFFDB2777),
+  Color(0xFF65A30D),
+  Color(0xFFCA8A04),
+  Color(0xFF4F46E5),
+  Color(0xFF0D9488),
+];
+
+/// A member's last point counts as fresh for this long.
+const Duration kFreshPosition = Duration(minutes: 10);
+
+String _hex(Color c) =>
+    '#${(c.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}';
 
 void main() => runApp(const SplavApp());
 
@@ -58,30 +80,79 @@ class _RiverMapPageState extends State<RiverMapPage> {
   double? _offlineProgress; // 0..100 while downloading
   String? _offlineDone;
 
+  // Trip stats (work offline, from this phone's GPS).
+  final _groupStore = GroupStore();
+  TripStart? _tripStart;
+
+  // Group trip.
+  final _groupApi = GroupApi();
+  Identity? _me;
+  Membership? _group;
+  GroupStatus? _groupStatus;
+  String? _groupNote;
+  PositionReport? _pendingReport;
+  bool _leaderRouteDirty = false;
+  bool _syncing = false;
+  List<Circle> _memberCircles = [];
+  Timer? _ticker;
+
+  bool get _isLeader => _group != null && _me != null && _group!.leaderId == _me!.memberId;
+  bool get _isFollower => _group != null && !_isLeader;
+
   @override
   void initState() {
     super.initState();
     _restore();
+    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      setState(() {}); // Refresh elapsed time and "N min ago".
+      _syncGroup();
+    });
   }
 
   @override
   void dispose() {
+    _ticker?.cancel();
     _gps?.cancel();
     WakelockPlus.disable();
     super.dispose();
   }
 
   Future<void> _restore() async {
+    final me = await _groupStore.identity();
+    final group = await _groupStore.membership();
+    final status = group == null ? null : await _groupStore.lastStatus();
+    final pending = group == null ? null : await _groupStore.pendingReport();
+    final tripStart = await _groupStore.tripStart();
     final saved = await _store.load();
-    if (saved == null || saved.line.length < 2) return;
+    if (!mounted) return;
     setState(() {
-      _waypoints
-        ..clear()
-        ..addAll(saved.waypoints);
-      _route = RouteLine(saved.line);
-      _speedKmh = saved.speedKmh;
+      _me = me;
+      _group = group;
+      _groupStatus = status;
+      _pendingReport = pending;
+      _tripStart = tripStart;
+      if (saved != null && saved.line.length >= 2) {
+        _waypoints
+          ..clear()
+          ..addAll(saved.waypoints);
+        _route = RouteLine(saved.line);
+        _speedKmh = saved.speedKmh;
+      }
     });
     await _redraw(fit: true);
+    await _syncGroup();
+  }
+
+  SavedRoute? _currentSavedRoute() {
+    final route = _route;
+    if (route == null) return null;
+    return SavedRoute(waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh);
+  }
+
+  Future<void> _resetTripStart() async {
+    _tripStart = null;
+    await _groupStore.saveTripStart(null);
   }
 
   // ---------- Map ----------
@@ -95,6 +166,10 @@ class _RiverMapPageState extends State<RiverMapPage> {
 
   Future<void> _onMapClick(Point<double> _, LatLng at) async {
     if (_mode != Mode.planning || _busy) return;
+    if (_isFollower) {
+      setState(() => _error = 'Маршрут задаёт ведущий группы. Свой можно строить, выйдя из группы.');
+      return;
+    }
     final p = GeoPoint(at.latitude, at.longitude);
     setState(() {
       _error = null;
@@ -137,6 +212,9 @@ class _RiverMapPageState extends State<RiverMapPage> {
       ));
     }
 
+    _memberCircles = [];
+    await _drawMembers();
+
     if (fit && route != null) {
       final (sw, ne) = route.bounds(padDeg: 0.01);
       await map.animateCamera(CameraUpdate.newLatLngBounds(
@@ -155,7 +233,12 @@ class _RiverMapPageState extends State<RiverMapPage> {
       final route = RouteLine(line);
       setState(() => _route = route);
       await _store.save(SavedRoute(waypoints: _waypoints, line: line, speedKmh: _speedKmh));
+      await _resetTripStart();
       await _redraw(fit: true);
+      if (_isLeader) {
+        _leaderRouteDirty = true;
+        unawaited(_syncGroup());
+      }
     } on Object catch (e) {
       setState(() {
         _error = e is BRouterException
@@ -170,8 +253,13 @@ class _RiverMapPageState extends State<RiverMapPage> {
   }
 
   Future<void> _reset() async {
+    if (_isFollower) {
+      setState(() => _error = 'Маршрут задаёт ведущий группы. Свой можно строить, выйдя из группы.');
+      return;
+    }
     await _stopNavigation();
     await _store.clear();
+    await _resetTripStart();
     setState(() {
       _waypoints.clear();
       _route = null;
@@ -249,6 +337,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
     final route = _route;
     if (route == null || !await _ensureLocationPermission()) return;
     await WakelockPlus.enable();
+    _tripStart ??= await _groupStore.tripStart();
     setState(() {
       _mode = Mode.navigating;
       _error = null;
@@ -260,9 +349,24 @@ class _RiverMapPageState extends State<RiverMapPage> {
       ),
     ).listen((pos) {
       final here = GeoPoint(pos.latitude, pos.longitude);
+      final progress = route.progressOf(here);
+      final now = DateTime.now();
+      if (_tripStart == null) {
+        _tripStart = TripStart(now, progress.alongM);
+        _groupStore.saveTripStart(_tripStart);
+      }
       setState(() {
-        _progress = route.progressOf(here);
+        _progress = progress;
         _gpsAccuracyM = pos.accuracy;
+        _pendingReport = PositionReport(
+          position: here,
+          accuracyM: pos.accuracy,
+          alongM: progress.alongM,
+          remainingM: progress.remainingM,
+          avgSpeedKmh: _averageSpeed(progress, now),
+          startedAt: _tripStart!.startedAt,
+          positionAt: now,
+        );
       });
       _map?.animateCamera(CameraUpdate.newLatLng(LatLng(pos.latitude, pos.longitude)));
     }, onError: (Object e) {
@@ -280,6 +384,405 @@ class _RiverMapPageState extends State<RiverMapPage> {
         _progress = null;
       });
     }
+  }
+
+  double? _averageSpeed(RouteProgress p, DateTime now) {
+    final start = _tripStart;
+    if (start == null) return null;
+    return averageSpeedKmh(
+      alongAtStartM: start.alongAtStartM,
+      alongNowM: p.alongM,
+      startedAt: start.startedAt,
+      now: now,
+    );
+  }
+
+  // ---------- Group trip ----------
+
+  /// Sends this phone's position and fetches everyone else's.
+  /// Without a network it keeps the last known data and tries again later.
+  Future<void> _syncGroup() async {
+    final group = _group;
+    final me = _me;
+    if (group == null || me == null || _syncing || !_groupApi.isConfigured) return;
+    _syncing = true;
+    try {
+      if (_leaderRouteDirty && _isLeader) {
+        final saved = _currentSavedRoute();
+        if (saved != null) {
+          final v = await _groupApi.updateRoute(group.code, me.memberId, me.token, saved.toJson());
+          _group = group.withRouteVersion(v);
+          await _groupStore.saveMembership(_group!);
+        }
+        _leaderRouteDirty = false;
+      }
+      final report = _pendingReport;
+      if (report != null) {
+        await _groupApi.report(group.code, me.memberId, me.token, report);
+        if (identical(_pendingReport, report)) _pendingReport = null;
+        await _groupStore.savePendingReport(null);
+      }
+      final status = await _groupApi.status(group.code, me.memberId, me.token);
+      await _groupStore.saveStatus(status);
+      if (!_isLeader && status.routeVersion > (_group?.routeVersion ?? 0)) {
+        await _takeGroupRoute(group.code, me);
+      }
+      if (!mounted) return;
+      setState(() {
+        _groupStatus = status;
+        _groupNote = null;
+      });
+      await _drawMembers();
+    } on GroupException catch (e) {
+      if (mounted) setState(() => _groupNote = e.message);
+    } on Object {
+      // No signal. Keep the last report to send it later.
+      final pending = _pendingReport;
+      if (pending != null) await _groupStore.savePendingReport(pending);
+      if (mounted) setState(() => _groupNote = 'Нет сети: показываю последние известные точки');
+    } finally {
+      _syncing = false;
+    }
+  }
+
+  /// Loads the leader's (new) route onto this phone.
+  Future<void> _takeGroupRoute(String code, Identity me) async {
+    final (json, version) = await _groupApi.fetchRoute(code, me.memberId, me.token);
+    await _applyGroupRoute(json);
+    _group = _group?.withRouteVersion(version);
+    if (_group != null) await _groupStore.saveMembership(_group!);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Ведущий обновил маршрут группы')),
+      );
+    }
+  }
+
+  Future<void> _applyGroupRoute(Map<String, dynamic> json) async {
+    final saved = SavedRoute.fromJson(json);
+    if (saved.line.length < 2) return;
+    final route = RouteLine(saved.line);
+    await _store.save(saved);
+    if (!mounted) return;
+    setState(() {
+      _waypoints
+        ..clear()
+        ..addAll(saved.waypoints);
+      _route = route;
+      _speedKmh = saved.speedKmh;
+      _offlineDone = null;
+      if (_progress != null) _progress = null;
+    });
+    await _redraw(fit: _mode == Mode.planning);
+    if (_mode == Mode.navigating) {
+      // Re-attach the GPS stream to the new route.
+      await _stopNavigation();
+      await _startNavigation();
+    }
+  }
+
+  List<MemberStatus> get _others => [
+        for (final m in _groupStatus?.members ?? const <MemberStatus>[])
+          if (m.memberId != _me?.memberId) m,
+      ];
+
+  Color _memberColor(MemberStatus m) {
+    final all = _groupStatus?.members ?? const <MemberStatus>[];
+    final i = all.indexWhere((x) => x.memberId == m.memberId);
+    return kMemberColors[(i < 0 ? 0 : i) % kMemberColors.length];
+  }
+
+  Future<void> _drawMembers() async {
+    final map = _map;
+    if (map == null || !_styleReady) return;
+    if (_memberCircles.isNotEmpty) {
+      await map.removeCircles(_memberCircles);
+      _memberCircles = [];
+    }
+    if (_group == null) return;
+    final now = DateTime.now();
+    final options = <CircleOptions>[];
+    for (final m in _others) {
+      final p = m.position;
+      final at = m.positionAt;
+      if (p == null || at == null) continue;
+      final fresh = now.difference(at) < kFreshPosition;
+      options.add(CircleOptions(
+        geometry: LatLng(p.lat, p.lon),
+        circleRadius: 8,
+        circleColor: _hex(_memberColor(m)),
+        circleOpacity: fresh ? 1.0 : 0.45,
+        circleStrokeColor: '#FFFFFF',
+        circleStrokeWidth: 2.5,
+      ));
+    }
+    if (options.isNotEmpty) _memberCircles = await map.addCircles(options);
+  }
+
+  Future<bool> _askName(Identity me) async {
+    if (me.name.trim().isNotEmpty) return true;
+    final controller = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Как тебя подписать?'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          decoration: const InputDecoration(hintText: 'Например, Паша'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Готово'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return false;
+    await _groupStore.saveName(name);
+    _me = await _groupStore.identity();
+    return true;
+  }
+
+  Future<void> _createGroup(String groupName) async {
+    final saved = _currentSavedRoute();
+    var me = _me ?? await _groupStore.identity();
+    if (saved == null || !await _askName(me)) return;
+    me = _me!;
+    setState(() => _busy = true);
+    try {
+      final code = await _groupApi.createGroup(
+        name: groupName,
+        memberId: me.memberId,
+        token: me.token,
+        memberName: me.name,
+        route: saved.toJson(),
+      );
+      final group = Membership(code: code, name: groupName, leaderId: me.memberId, routeVersion: 1);
+      await _groupStore.saveMembership(group);
+      setState(() {
+        _group = group;
+        _groupStatus = null;
+        _groupNote = null;
+      });
+      await _syncGroup();
+      if (mounted) _openGroupSheet();
+    } on Object catch (e) {
+      _showError(e is GroupException ? e.message : 'Нет связи с сервером. Группа создаётся, когда есть интернет.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _joinGroup(String code) async {
+    var me = _me ?? await _groupStore.identity();
+    if (!await _askName(me)) return;
+    me = _me!;
+    setState(() => _busy = true);
+    try {
+      if (_mode == Mode.navigating) await _stopNavigation();
+      final joined = await _groupApi.joinGroup(
+        code: code,
+        memberId: me.memberId,
+        token: me.token,
+        memberName: me.name,
+      );
+      final group = Membership(
+        code: joined.code,
+        name: joined.name,
+        leaderId: joined.leaderId,
+        routeVersion: joined.routeVersion,
+      );
+      await _groupStore.saveMembership(group);
+      await _resetTripStart();
+      setState(() {
+        _group = group;
+        _groupStatus = null;
+        _groupNote = null;
+      });
+      await _applyGroupRoute(joined.route);
+      await _syncGroup();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Ты в группе «${joined.name}». Скачай карту офлайн, пока есть интернет.'),
+        ));
+      }
+    } on Object catch (e) {
+      _showError(e is GroupException ? e.message : 'Нет связи с сервером. Войти в группу можно, когда есть интернет.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _leaveGroup() async {
+    final group = _group;
+    final me = _me;
+    if (group == null || me == null) return;
+    try {
+      await _groupApi.leave(group.code, me.memberId, me.token);
+    } on Object {
+      // Offline: leave on this phone anyway.
+    }
+    await _groupStore.leaveGroup();
+    setState(() {
+      _group = null;
+      _groupStatus = null;
+      _groupNote = null;
+      _pendingReport = null;
+    });
+    await _drawMembers();
+  }
+
+  void _showError(String message) {
+    if (!mounted) return;
+    setState(() => _error = message);
+  }
+
+  void _openGroupSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+        child: SafeArea(child: _group == null ? _groupStartSheet(ctx) : _groupInfoSheet(ctx)),
+      ),
+    );
+  }
+
+  Widget _groupStartSheet(BuildContext ctx) {
+    final now = DateTime.now();
+    final nameController = TextEditingController(
+        text: 'Сплав ${now.day.toString().padLeft(2, '0')}.${now.month.toString().padLeft(2, '0')}');
+    final codeController = TextEditingController();
+    final hasRoute = _route != null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Групповой сплав', style: Theme.of(ctx).textTheme.titleLarge),
+          const SizedBox(height: 4),
+          const Text('Все в группе видят маршрут, где кто был в последний раз '
+              'на связи, сколько осталось и когда кто будет на финише.'),
+          if (!_groupApi.isConfigured) ...[
+            const SizedBox(height: 12),
+            Text('Сервер для групп ещё не подключён в этой сборке.',
+                style: TextStyle(color: Colors.red.shade700)),
+          ],
+          const SizedBox(height: 16),
+          Text('Я ведущий', style: Theme.of(ctx).textTheme.titleMedium),
+          TextField(
+            controller: nameController,
+            decoration: const InputDecoration(labelText: 'Название группы'),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            icon: const Icon(Icons.group_add),
+            label: Text(hasRoute ? 'Создать группу с моим маршрутом' : 'Сначала построй маршрут'),
+            onPressed: hasRoute
+                ? () {
+                    Navigator.pop(ctx);
+                    _createGroup(nameController.text.trim().isEmpty
+                        ? 'Сплав'
+                        : nameController.text.trim());
+                  }
+                : null,
+          ),
+          const SizedBox(height: 20),
+          Text('Я участник', style: Theme.of(ctx).textTheme.titleMedium),
+          TextField(
+            controller: codeController,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(labelText: 'Код группы от ведущего'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.login),
+            label: const Text('Войти в группу'),
+            onPressed: () {
+              final code = codeController.text.trim().toUpperCase();
+              if (code.isEmpty) return;
+              Navigator.pop(ctx);
+              _joinGroup(code);
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _groupInfoSheet(BuildContext ctx) {
+    final group = _group!;
+    final status = _groupStatus;
+    final now = DateTime.now();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(group.name, style: Theme.of(ctx).textTheme.titleLarge),
+          Text(_isLeader ? 'Ты ведущий' : 'Ты участник'),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Text('Код: ', style: Theme.of(ctx).textTheme.titleMedium),
+              SelectableText(group.code,
+                  style: Theme.of(ctx).textTheme.headlineMedium?.copyWith(letterSpacing: 4)),
+              const Spacer(),
+              IconButton(
+                tooltip: 'Скопировать код',
+                icon: const Icon(Icons.copy),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: group.code));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Код скопирован, отправь его группе')),
+                  );
+                },
+              ),
+            ],
+          ),
+          const Text('Участники вводят этот код: «Группа» → «Войти в группу».'),
+          const SizedBox(height: 12),
+          if (status != null)
+            Text('Обновлено ${formatAgo(now.difference(status.fetchedAt))}',
+                style: Theme.of(ctx).textTheme.bodySmall),
+          if (status != null)
+            for (final m in status.members)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: CircleAvatar(radius: 8, backgroundColor: _memberColor(m)),
+                title: Text(m.memberId == _me?.memberId
+                    ? '${m.name} (ты)'
+                    : m.memberId == status.leaderId
+                        ? '${m.name} (ведущий)'
+                        : m.name),
+                subtitle: Text(_memberLine(m, now)),
+              ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.logout),
+            label: const Text('Выйти из группы'),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _leaveGroup();
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _memberLine(MemberStatus m, DateTime now) {
+    final summary = memberSummary(m, now, _speedKmh);
+    final at = m.positionAt;
+    if (at == null) return summary;
+    return '$summary\nна связи ${formatAgo(now.difference(at))}';
   }
 
   // ---------- UI ----------
@@ -310,7 +813,13 @@ class _RiverMapPageState extends State<RiverMapPage> {
               child: SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.all(12),
-                  child: _mode == Mode.navigating ? _navPanel() : _planPanel(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_group != null) _groupPanel(),
+                      _mode == Mode.navigating ? _navPanel() : _planPanel(),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -326,8 +835,10 @@ class _RiverMapPageState extends State<RiverMapPage> {
       text = _error!;
     } else if (_mode == Mode.navigating) {
       text = 'Навигатор: держи телефон с GPS, экран не гаснет';
+    } else if (_isFollower) {
+      text = 'Группа «${_group!.name}»: маршрут от ведущего';
     } else if (_waypoints.isEmpty) {
-      text = 'Тапни по реке, где начинаешь сплав';
+      text = 'Тапни по реке, где начинаешь сплав, или войди в группу';
     } else if (_route == null) {
       text = 'Теперь тапни по реке, где финиш';
     } else {
@@ -340,7 +851,13 @@ class _RiverMapPageState extends State<RiverMapPage> {
         child: Row(
           children: [
             Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
-            if (_waypoints.isNotEmpty)
+            IconButton(
+              tooltip: 'Группа',
+              icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
+                  color: _group == null ? null : Theme.of(context).colorScheme.primary),
+              onPressed: _openGroupSheet,
+            ),
+            if (_waypoints.isNotEmpty && !_isFollower)
               IconButton(
                 tooltip: 'Сбросить',
                 icon: const Icon(Icons.close),
@@ -406,6 +923,85 @@ class _RiverMapPageState extends State<RiverMapPage> {
     );
   }
 
+  String _etaLine(RouteProgress p) {
+    final now = DateTime.now();
+    final avg = _averageSpeed(p, now);
+    final speed = avg ?? _speedKmh;
+    final left = timeFor(p.remainingM, speed);
+    final how = avg == null ? 'при ${speed.toStringAsFixed(1)} км/ч' : 'по средней скорости';
+    return '≈ ${formatElapsed(left)} $how · финиш в ${formatClock(now.add(left))}';
+  }
+
+  String _elapsedLine(RouteProgress? p) {
+    final now = DateTime.now();
+    final elapsed = now.difference(_tripStart!.startedAt);
+    final avg = p == null ? null : _averageSpeed(p, now);
+    final avgText = avg == null ? '' : ' · средняя ${avg.toStringAsFixed(1).replaceAll('.', ',')} км/ч';
+    return 'в пути ${formatElapsed(elapsed)}$avgText';
+  }
+
+  Widget _groupPanel() {
+    final now = DateTime.now();
+    final others = _others;
+    return Card(
+      child: InkWell(
+        onTap: _openGroupSheet,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.groups, size: 18),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text('${_group!.name} · код ${_group!.code}',
+                        style: Theme.of(context).textTheme.labelLarge),
+                  ),
+                ],
+              ),
+              if (_groupNote != null)
+                Text(_groupNote!, style: Theme.of(context).textTheme.bodySmall),
+              if (others.isEmpty)
+                const Text('Пока никого. Отправь код участникам.')
+              else
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 120),
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: EdgeInsets.zero,
+                    children: [
+                      for (final m in others)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4, right: 8),
+                                child: CircleAvatar(radius: 6, backgroundColor: _memberColor(m)),
+                              ),
+                              Expanded(
+                                child: Text(
+                                  '${m.name}: ${_memberLine(m, now).replaceAll('\n', ' · ')}',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _navPanel() {
     final route = _route!;
     final p = _progress;
@@ -420,8 +1016,12 @@ class _RiverMapPageState extends State<RiverMapPage> {
             Text('Осталось до финиша', style: Theme.of(context).textTheme.labelLarge),
             Text(p == null ? 'Ищу GPS…' : formatKm(p.remainingM),
                 style: Theme.of(context).textTheme.displayMedium),
-            if (p != null)
-              Text('≈ ${formatDuration(p.remainingM, _speedKmh)} · пройдено ${formatKm(p.alongM)} из ${formatKm(route.lengthM)}'),
+            if (p != null) ...[
+              Text(_etaLine(p)),
+              Text('пройдено ${formatKm(p.alongM)} из ${formatKm(route.lengthM)}'),
+            ],
+            if (_tripStart != null)
+              Text(_elapsedLine(p)),
             if (offRoute)
               Text('Ты в ${formatKm(p.offRouteM)} от маршрута',
                   style: const TextStyle(color: Colors.red)),

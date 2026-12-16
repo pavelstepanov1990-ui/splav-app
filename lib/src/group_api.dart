@@ -1,0 +1,303 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import 'geo.dart';
+import 'group_config.dart';
+
+/// One member of a trip group, as the server last heard from them.
+class MemberStatus {
+  const MemberStatus({
+    required this.memberId,
+    required this.name,
+    this.position,
+    this.accuracyM,
+    this.alongM,
+    this.remainingM,
+    this.avgSpeedKmh,
+    this.startedAt,
+    this.positionAt,
+  });
+
+  final String memberId;
+  final String name;
+  final GeoPoint? position;
+  final double? accuracyM;
+  final double? alongM;
+  final double? remainingM;
+  final double? avgSpeedKmh;
+  final DateTime? startedAt;
+  final DateTime? positionAt;
+
+  factory MemberStatus.fromJson(Map<String, dynamic> j) {
+    final lat = (j['lat'] as num?)?.toDouble();
+    final lon = (j['lon'] as num?)?.toDouble();
+    return MemberStatus(
+      memberId: j['member_id'] as String,
+      name: j['name'] as String,
+      position: lat == null || lon == null ? null : GeoPoint(lat, lon),
+      accuracyM: (j['accuracy_m'] as num?)?.toDouble(),
+      alongM: (j['along_m'] as num?)?.toDouble(),
+      remainingM: (j['remaining_m'] as num?)?.toDouble(),
+      avgSpeedKmh: (j['avg_speed_kmh'] as num?)?.toDouble(),
+      startedAt: _time(j['started_at']),
+      positionAt: _time(j['position_at']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'member_id': memberId,
+        'name': name,
+        'lat': position?.lat,
+        'lon': position?.lon,
+        'accuracy_m': accuracyM,
+        'along_m': alongM,
+        'remaining_m': remainingM,
+        'avg_speed_kmh': avgSpeedKmh,
+        'started_at': startedAt?.toUtc().toIso8601String(),
+        'position_at': positionAt?.toUtc().toIso8601String(),
+      };
+}
+
+/// The whole group as last fetched from the server.
+class GroupStatus {
+  const GroupStatus({
+    required this.code,
+    required this.name,
+    required this.leaderId,
+    required this.routeVersion,
+    required this.members,
+    required this.fetchedAt,
+  });
+
+  final String code;
+  final String name;
+  final String leaderId;
+  final int routeVersion;
+  final List<MemberStatus> members;
+
+  /// When this phone got the status, by the phone's clock.
+  final DateTime fetchedAt;
+
+  factory GroupStatus.fromJson(Map<String, dynamic> j, {DateTime? fetchedAt}) => GroupStatus(
+        code: j['code'] as String,
+        name: j['name'] as String,
+        leaderId: j['leader_id'] as String,
+        routeVersion: (j['route_version'] as num?)?.toInt() ?? 1,
+        members: [
+          for (final m in (j['members'] as List? ?? const []))
+            MemberStatus.fromJson(m as Map<String, dynamic>),
+        ],
+        fetchedAt: fetchedAt ?? _time(j['fetched_at']) ?? DateTime.now(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'name': name,
+        'leader_id': leaderId,
+        'route_version': routeVersion,
+        'members': [for (final m in members) m.toJson()],
+        'fetched_at': fetchedAt.toUtc().toIso8601String(),
+      };
+}
+
+/// What a member gets on joining: the group and the leader's route.
+class JoinedGroup {
+  const JoinedGroup({
+    required this.code,
+    required this.name,
+    required this.leaderId,
+    required this.route,
+    required this.routeVersion,
+  });
+
+  final String code;
+  final String name;
+  final String leaderId;
+  final Map<String, dynamic> route;
+  final int routeVersion;
+}
+
+/// A position report: where this phone is and how the trip goes.
+class PositionReport {
+  const PositionReport({
+    required this.position,
+    required this.accuracyM,
+    required this.alongM,
+    required this.remainingM,
+    required this.avgSpeedKmh,
+    required this.startedAt,
+    required this.positionAt,
+  });
+
+  final GeoPoint position;
+  final double accuracyM;
+  final double alongM;
+  final double remainingM;
+  final double? avgSpeedKmh;
+  final DateTime startedAt;
+  final DateTime positionAt;
+
+  Map<String, dynamic> toJson() => {
+        'lat': position.lat,
+        'lon': position.lon,
+        'accuracy_m': accuracyM,
+        'along_m': alongM,
+        'remaining_m': remainingM,
+        'avg_speed_kmh': avgSpeedKmh,
+        'started_at': startedAt.toUtc().toIso8601String(),
+        'position_at': positionAt.toUtc().toIso8601String(),
+      };
+
+  factory PositionReport.fromJson(Map<String, dynamic> j) => PositionReport(
+        position: GeoPoint((j['lat'] as num).toDouble(), (j['lon'] as num).toDouble()),
+        accuracyM: (j['accuracy_m'] as num).toDouble(),
+        alongM: (j['along_m'] as num).toDouble(),
+        remainingM: (j['remaining_m'] as num).toDouble(),
+        avgSpeedKmh: (j['avg_speed_kmh'] as num?)?.toDouble(),
+        startedAt: DateTime.parse(j['started_at'] as String),
+        positionAt: DateTime.parse(j['position_at'] as String),
+      );
+}
+
+/// Talks to the trip-group functions in Supabase (see supabase/schema.sql).
+///
+/// Uses plain HTTPS calls to Supabase's REST endpoint, so it needs no extra
+/// native packages. Every call needs a network; callers treat a failure as
+/// "no signal right now" and try again later.
+class GroupApi {
+  GroupApi({http.Client? client, String? url, String? key})
+      : _client = client ?? http.Client(),
+        _url = url ?? kSupabaseUrl,
+        _key = key ?? kSupabaseKey;
+
+  final http.Client _client;
+  final String _url;
+  final String _key;
+
+  bool get isConfigured => _url.isNotEmpty && _key.isNotEmpty;
+
+  Future<String> createGroup({
+    required String name,
+    required String memberId,
+    required String token,
+    required String memberName,
+    required Map<String, dynamic> route,
+  }) async {
+    final code = await _rpc('trip_create_group', {
+      'p_name': name,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_member_name': memberName,
+      'p_route': route,
+    });
+    return code as String;
+  }
+
+  Future<JoinedGroup> joinGroup({
+    required String code,
+    required String memberId,
+    required String token,
+    required String memberName,
+  }) async {
+    final j = await _rpc('trip_join_group', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_member_name': memberName,
+    }) as Map<String, dynamic>;
+    return JoinedGroup(
+      code: j['code'] as String,
+      name: j['name'] as String,
+      leaderId: j['leader_id'] as String,
+      route: j['route'] as Map<String, dynamic>,
+      routeVersion: (j['route_version'] as num).toInt(),
+    );
+  }
+
+  Future<int> updateRoute(String code, String memberId, String token, Map<String, dynamic> route) async {
+    final v = await _rpc('trip_update_route', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_route': route,
+    });
+    return (v as num).toInt();
+  }
+
+  Future<(Map<String, dynamic>, int)> fetchRoute(String code, String memberId, String token) async {
+    final j = await _rpc('trip_route', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+    }) as Map<String, dynamic>;
+    return (j['route'] as Map<String, dynamic>, (j['route_version'] as num).toInt());
+  }
+
+  Future<void> report(String code, String memberId, String token, PositionReport r) async {
+    await _rpc('trip_report', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_lat': r.position.lat,
+      'p_lon': r.position.lon,
+      'p_accuracy_m': r.accuracyM,
+      'p_along_m': r.alongM,
+      'p_remaining_m': r.remainingM,
+      'p_avg_speed_kmh': r.avgSpeedKmh,
+      'p_started_at': r.startedAt.toUtc().toIso8601String(),
+      'p_position_at': r.positionAt.toUtc().toIso8601String(),
+    });
+  }
+
+  Future<GroupStatus> status(String code, String memberId, String token) async {
+    final j = await _rpc('trip_status', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+    }) as Map<String, dynamic>;
+    return GroupStatus.fromJson(j, fetchedAt: DateTime.now());
+  }
+
+  Future<void> leave(String code, String memberId, String token) async {
+    await _rpc('trip_leave', {'p_code': code, 'p_member_id': memberId, 'p_token': token});
+  }
+
+  Future<Object?> _rpc(String fn, Map<String, dynamic> args) async {
+    if (!isConfigured) {
+      throw GroupException('Групповой режим ещё не подключён к серверу');
+    }
+    final headers = {
+      'apikey': _key,
+      'Content-Type': 'application/json',
+      // Old-style keys are JWTs and also go in Authorization; new
+      // "sb_publishable_" keys must only be sent as apikey.
+      if (_key.startsWith('eyJ')) 'Authorization': 'Bearer $_key',
+    };
+    final response = await _client
+        .post(Uri.parse('$_url/rest/v1/rpc/$fn'), headers: headers, body: jsonEncode(args))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode >= 300) {
+      throw GroupException(_explain(utf8.decode(response.bodyBytes)));
+    }
+    final body = utf8.decode(response.bodyBytes);
+    return body.isEmpty ? null : jsonDecode(body);
+  }
+
+  static String _explain(String body) {
+    if (body.contains('group not found')) return 'Группа с таким кодом не найдена';
+    if (body.contains('not a member')) return 'Ты больше не в этой группе';
+    if (body.contains('only the leader')) return 'Маршрут меняет только ведущий';
+    final short = body.length > 160 ? '${body.substring(0, 160)}…' : body;
+    return 'Сервер ответил ошибкой: $short';
+  }
+}
+
+class GroupException implements Exception {
+  GroupException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+DateTime? _time(Object? v) => v is String ? DateTime.tryParse(v) : null;
