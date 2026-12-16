@@ -5,7 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'geo.dart';
 
-/// A planned river trip saved on the phone.
+/// A river trip saved on the phone: a planned route (start and finish),
+/// a plan with only a start, or a GPS track recorded on a trip.
 class SavedRoute {
   SavedRoute({
     required this.waypoints,
@@ -17,6 +18,10 @@ class SavedRoute {
     this.offlineRegionId,
     this.allowCanals = false,
     DateTime? updatedAt,
+    this.recorded = false,
+    this.tripStartedAt,
+    this.tripFinishedAt,
+    this.movingSeconds,
   })  : createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? createdAt ?? DateTime.now();
 
@@ -38,17 +43,39 @@ class SavedRoute {
   /// Last change, to tell which copy is newer when syncing with the cloud.
   final DateTime updatedAt;
 
+  /// A GPS track recorded on a trip (not a plan).
+  final bool recorded;
+
+  /// For a recorded track: when the trip started and ended, and how long
+  /// the boat was actually moving.
+  final DateTime? tripStartedAt;
+  final DateTime? tripFinishedAt;
+  final int? movingSeconds;
+
   bool get hasOfflineMap => offlineRegionId != null;
+
+  /// A plan with only a start: paddle until tired, no finish.
+  bool get isOpenEnded => line.length < 2 && waypoints.isNotEmpty;
+
+  /// Something that can be opened on the map.
+  bool get isUsable => line.length >= 2 || waypoints.isNotEmpty;
 
   double get lengthM => line.length < 2 ? 0 : RouteLine(line).lengthM;
 
   /// "Маршрут 23,4 км · 16.12" when the user gave no name.
-  String get title => (name != null && name!.trim().isNotEmpty) ? name! : defaultName(lengthM, createdAt);
+  String get title => (name != null && name!.trim().isNotEmpty)
+      ? name!
+      : recorded
+          ? 'Трек ${formatKm(lengthM)} · ${_day(tripStartedAt ?? createdAt)}'
+          : isOpenEnded
+              ? 'Старт без финиша · ${_day(createdAt)}'
+              : defaultName(lengthM, createdAt);
 
-  static String defaultName(double lengthM, DateTime at) {
+  static String defaultName(double lengthM, DateTime at) => 'Маршрут ${formatKm(lengthM)} · ${_day(at)}';
+
+  static String _day(DateTime at) {
     final d = at.toLocal();
-    return 'Маршрут ${formatKm(lengthM)} · '
-        '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
+    return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
   }
 
   SavedRoute copyWith({
@@ -69,6 +96,10 @@ class SavedRoute {
         offlineRegionId: clearOffline ? null : (offlineRegionId ?? this.offlineRegionId),
         allowCanals: allowCanals,
         updatedAt: updatedAt ?? this.updatedAt,
+        recorded: recorded,
+        tripStartedAt: tripStartedAt,
+        tripFinishedAt: tripFinishedAt,
+        movingSeconds: movingSeconds,
       );
 
   /// The part other phones need (used for group trips).
@@ -87,6 +118,10 @@ class SavedRoute {
         'offlineRegionId': offlineRegionId,
         'allowCanals': allowCanals,
         'updatedAt': updatedAt.toUtc().toIso8601String(),
+        if (recorded) 'recorded': true,
+        if (tripStartedAt != null) 'tripStartedAt': tripStartedAt!.toUtc().toIso8601String(),
+        if (tripFinishedAt != null) 'tripFinishedAt': tripFinishedAt!.toUtc().toIso8601String(),
+        if (movingSeconds != null) 'movingSeconds': movingSeconds,
       };
 
   /// What goes to the cloud: everything except things that only make sense
@@ -108,6 +143,11 @@ class SavedRoute {
         offlineRegionId: (json['offlineRegionId'] as num?)?.toInt(),
         allowCanals: json['allowCanals'] == true,
         updatedAt: json['updatedAt'] is String ? DateTime.tryParse(json['updatedAt'] as String) : null,
+        recorded: json['recorded'] == true,
+        tripStartedAt: json['tripStartedAt'] is String ? DateTime.tryParse(json['tripStartedAt'] as String) : null,
+        tripFinishedAt:
+            json['tripFinishedAt'] is String ? DateTime.tryParse(json['tripFinishedAt'] as String) : null,
+        movingSeconds: (json['movingSeconds'] as num?)?.toInt(),
       );
 }
 

@@ -154,7 +154,9 @@ class PositionReport {
   final GeoPoint position;
   final double accuracyM;
   final double alongM;
-  final double remainingM;
+
+  /// Null on a trip with no finish: then [alongM] is the distance paddled.
+  final double? remainingM;
   final double? avgSpeedKmh;
   final DateTime startedAt;
   final DateTime positionAt;
@@ -174,7 +176,7 @@ class PositionReport {
         position: GeoPoint((j['lat'] as num).toDouble(), (j['lon'] as num).toDouble()),
         accuracyM: (j['accuracy_m'] as num).toDouble(),
         alongM: (j['along_m'] as num).toDouble(),
-        remainingM: (j['remaining_m'] as num).toDouble(),
+        remainingM: (j['remaining_m'] as num?)?.toDouble(),
         avgSpeedKmh: (j['avg_speed_kmh'] as num?)?.toDouble(),
         startedAt: DateTime.parse(j['started_at'] as String),
         positionAt: DateTime.parse(j['position_at'] as String),

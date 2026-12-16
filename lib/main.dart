@@ -22,6 +22,7 @@ import 'src/profile.dart';
 import 'src/route_store.dart';
 import 'src/route_sync.dart';
 import 'src/social_sign_in.dart';
+import 'src/track.dart';
 import 'src/trip_stats.dart';
 import 'src/weather.dart';
 import 'src/weather_view.dart';
@@ -105,6 +106,14 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   final _groupStore = GroupStore();
   TripStart? _tripStart;
 
+  // The GPS track of the trip under way, recorded with or without a plan.
+  final _trackStore = ActiveTrackStore();
+  TrackRecorder? _track;
+  Line? _trackLine;
+  bool _drawingTrack = false;
+  DateTime? _trackSavedAt;
+  double? _speedNowKmh;
+
   // Account (optional) and cloud backup of routes.
   final _auth = AuthService();
   late final _social = SocialSignIn(_auth.api);
@@ -163,6 +172,11 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     final onScreen = state == AppLifecycleState.resumed;
     if (onScreen == _onScreen) return;
     _onScreen = onScreen;
+    if (!onScreen && _track != null) {
+      // The phone may kill the app in the background: keep the track safe.
+      _trackStore.save(_track);
+      _trackSavedAt = DateTime.now();
+    }
     if (onScreen) {
       // Opening the app always brings the group up to date.
       setState(() {});
@@ -191,6 +205,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     final pending = group == null ? null : await _groupStore.pendingReport();
     final tripStart = await _groupStore.tripStart();
     final saved = await _store.load();
+    final track = await _trackStore.load();
     if (!mounted) return;
     setState(() {
       _me = me;
@@ -198,10 +213,11 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _groupStatus = status;
       _pendingReport = pending;
       _tripStart = tripStart;
-      if (saved != null && saved.line.length >= 2) _show(saved);
+      if (saved != null && saved.isUsable) _show(saved);
     });
     await _chat.open(_group?.code, _me);
     await _redraw(fit: true);
+    if (track != null) await _resumeTrack(track);
     unawaited(_syncRoutes());
     await _syncGroup();
   }
@@ -269,7 +285,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     _waypoints
       ..clear()
       ..addAll(saved.waypoints);
-    _route = RouteLine(saved.line);
+    _route = saved.line.length >= 2 ? RouteLine(saved.line) : null;
     _speedKmh = saved.speedKmh;
     _allowCanals = saved.allowCanals;
     _editing = false;
@@ -279,24 +295,36 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     _error = null;
   }
 
+  /// The plan on the screen: a route, or only a start.
   SavedRoute? _currentSavedRoute() {
     final route = _route;
-    if (route == null) return null;
-    final base = SavedRoute(
-        waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh, allowCanals: _allowCanals);
+    if (route == null && _waypoints.length != 1) return null;
+    final line = route?.points ?? const <GeoPoint>[];
     final saved = _saved;
-    if (saved == null) return base;
+    if (saved == null) {
+      return SavedRoute(waypoints: List.of(_waypoints), line: line, speedKmh: _speedKmh, allowCanals: _allowCanals);
+    }
     return SavedRoute(
-      waypoints: base.waypoints,
-      line: base.line,
+      waypoints: List.of(_waypoints),
+      line: line,
       speedKmh: _speedKmh,
       id: saved.id,
       name: saved.name,
       createdAt: saved.createdAt,
       offlineRegionId: saved.offlineRegionId,
       allowCanals: _allowCanals,
+      recorded: saved.recorded,
+      tripStartedAt: saved.tripStartedAt,
+      tripFinishedAt: saved.tripFinishedAt,
+      movingSeconds: saved.movingSeconds,
     );
   }
+
+  /// A plan with only a start is on the screen (no finish yet).
+  bool get _startOnly => _route == null && _waypoints.length == 1;
+
+  /// "23,4 км", or "без финиша" for a plan with only a start.
+  String _routeSize(SavedRoute r) => r.isOpenEnded ? 'без финиша' : formatKm(r.lengthM);
 
   Future<void> _resetTripStart() async {
     _tripStart = null;
@@ -317,7 +345,9 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     final p = GeoPoint(at.latitude, at.longitude);
     final route = _route;
     final correcting = _editing && route != null && _isLeader;
-    if (_group != null && !correcting) {
+    // The leader of a group with only a start may add a finish later.
+    final addingFinish = _isLeader && _startOnly;
+    if (_group != null && !correcting && !addingFinish) {
       setState(() => _error = _isLeader
           ? 'Открыта группа «${_group!.name}». Поправить её маршрут: «Править». '
               'Новый маршрут: значок группы → «Закрыть группу».'
@@ -347,6 +377,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         // A new tap after a finished route starts a new plan.
         _waypoints.clear();
         _route = null;
+        _saved = null;
         _allowCanals = false;
         _addedVias.clear();
         _routeWarning = null;
@@ -381,12 +412,16 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     if (route != null) {
       await map.addLine(LineOptions(
         geometry: [for (final p in route.points) LatLng(p.lat, p.lon)],
-        lineColor: '#0E7490',
+        // A recorded track is orange, a plan is blue.
+        lineColor: _saved?.recorded ?? false ? '#EA580C' : '#0E7490',
         lineWidth: 5,
         lineOpacity: 0.85,
         lineJoin: 'round',
       ));
     }
+    _trackLine = null;
+    final track = _track;
+    if (track != null && track.points.length >= 2) _trackLine = await map.addLine(_trackOptions(track));
     for (var i = 0; i < _waypoints.length; i++) {
       final p = _waypoints[i];
       final isStart = i == 0;
@@ -409,6 +444,38 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         LatLngBounds(southwest: LatLng(sw.lat, sw.lon), northeast: LatLng(ne.lat, ne.lon)),
         left: 40, top: 160, right: 40, bottom: 260,
       ));
+    } else if (fit && _startOnly) {
+      final s = _waypoints.first;
+      await map.animateCamera(CameraUpdate.newLatLngZoom(LatLng(s.lat, s.lon), 12));
+    }
+  }
+
+  LineOptions _trackOptions(TrackRecorder track) => LineOptions(
+        geometry: [for (final p in track.points) LatLng(p.lat, p.lon)],
+        lineColor: '#EA580C',
+        lineWidth: 4,
+        lineOpacity: 0.9,
+        lineJoin: 'round',
+      );
+
+  /// Draws the track being recorded, a bit longer with each GPS point.
+  Future<void> _drawTrack() async {
+    final map = _map;
+    final track = _track;
+    if (map == null || !_styleReady || track == null || track.points.length < 2 || _drawingTrack) return;
+    _drawingTrack = true;
+    try {
+      final line = _trackLine;
+      if (line == null) {
+        _trackLine = await map.addLine(_trackOptions(track));
+      } else {
+        await map.updateLine(line, _trackOptions(track));
+      }
+    } on Object {
+      // The map was redrawn meanwhile; the next point draws it again.
+      _trackLine = null;
+    } finally {
+      _drawingTrack = false;
     }
   }
 
@@ -425,7 +492,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       // A corrected route stays the same saved route (name, offline map).
       // So does the leader's rebuilt group route.
       final previous = _saved;
-      final keep = previous != null && (_isLeader || _editing || added == null);
+      // A plan with only a start becomes the same plan with a finish.
+      final keep = previous != null && (_isLeader || _editing || added == null || previous.isOpenEnded);
       final saved = await _store.save(SavedRoute(
         waypoints: List.of(_waypoints),
         line: line,
@@ -490,9 +558,24 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<void> _downloadOffline() async {
     final route = _route;
+    if (route == null && !_startOnly) return;
+    if (_saved == null) {
+      // A plan with only a start: keep it in "Мои маршруты" with its map.
+      final plan = _currentSavedRoute();
+      if (plan == null) return;
+      final stored = await _store.save(plan);
+      _routesChanged();
+      if (!mounted) return;
+      setState(() => _saved = stored);
+    }
     final routeId = _saved?.id;
-    if (route == null) return;
-    final (sw, ne) = route.bounds(padDeg: 0.03);
+    // With no finish, the map covers about 12 km around the start.
+    final (sw, ne) = route != null
+        ? route.bounds(padDeg: 0.03)
+        : (
+            GeoPoint(_waypoints.first.lat - 0.11, _waypoints.first.lon - 0.18),
+            GeoPoint(_waypoints.first.lat + 0.11, _waypoints.first.lon + 0.18),
+          );
     setState(() {
       _offlineProgress = 0;
       _offlineDone = null;
@@ -532,7 +615,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           minZoom: 8,
           maxZoom: 15,
         ),
-        metadata: {'name': _saved?.title ?? 'Маршрут ${formatKm(route.lengthM)}', 'routeId': ?routeId},
+        metadata: {'name': _saved?.title ?? 'Маршрут', 'routeId': ?routeId},
         onEvent: (event) {
           if (!mounted) return;
           setState(() {
@@ -578,40 +661,192 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return true;
   }
 
-  Future<void> _startNavigation() async {
-    final route = _route;
-    if (route == null || !await _ensureLocationPermission()) return;
+  /// Something to navigate: a route, or a plan with only a start.
+  bool get _canNavigate => _route != null || _startOnly;
+
+  /// Starts the navigator. With [quick] there is no plan at all: the start
+  /// is where the phone is now. A track is recorded either way.
+  Future<void> _startNavigation({bool quick = false}) async {
+    if (!quick && !_canNavigate) return;
+    if (!await _ensureLocationPermission()) return;
     if (_power.keepScreenOn) await WakelockPlus.enable();
-    _tripStart ??= await _groupStore.tripStart();
+    if (_track == null) {
+      // A new trip: time and speed count from now.
+      await _resetTripStart();
+      _track = TrackRecorder(
+        startedAt: DateTime.now(),
+        routeId: _saved?.id,
+        plannedStart: _saved == null && _startOnly ? _waypoints.first : null,
+      );
+      await _trackStore.save(_track);
+      _trackSavedAt = DateTime.now();
+    } else {
+      _tripStart ??= await _groupStore.tripStart();
+    }
+    if (!mounted) return;
     setState(() {
       _mode = Mode.navigating;
       _editing = false;
       _error = null;
     });
-    _gps = Geolocator.getPositionStream(locationSettings: _locationSettings()).listen((pos) {
-      final here = GeoPoint(pos.latitude, pos.longitude);
-      final progress = route.progressOf(here);
-      final now = DateTime.now();
-      _tripStart ??= TripStart(now, progress.alongM);
-      _tripStart!.addFix(progress.alongM, now);
-      _groupStore.saveTripStart(_tripStart);
-      setState(() {
-        _progress = progress;
-        _gpsAccuracyM = pos.accuracy;
-        _pendingReport = PositionReport(
-          position: here,
-          accuracyM: pos.accuracy,
-          alongM: progress.alongM,
-          remainingM: progress.remainingM,
-          avgSpeedKmh: _movingSpeed(progress),
-          startedAt: _tripStart!.startedAt,
-          positionAt: now,
-        );
-      });
-      _map?.animateCamera(CameraUpdate.newLatLng(LatLng(pos.latitude, pos.longitude)));
-    }, onError: (Object e) {
-      setState(() => _error = 'GPS: $e');
+    await _redraw();
+    _listenGps();
+  }
+
+  /// "Старт отсюда": no planning, the trip starts where the phone is.
+  Future<void> _quickStart() async {
+    if (_busy || _mode == Mode.navigating) return;
+    await _closeGroup();
+    await _store.clear();
+    setState(() {
+      _waypoints.clear();
+      _route = null;
+      _saved = null;
+      _editing = false;
+      _addedVias.clear();
+      _routeWarning = null;
+      _offlineDone = null;
     });
+    await _startNavigation(quick: true);
+  }
+
+  void _listenGps() {
+    _gps?.cancel();
+    _gps = Geolocator.getPositionStream(locationSettings: _locationSettings()).listen(_onFix, onError: (Object e) {
+      if (mounted) setState(() => _error = 'GPS: $e');
+    });
+  }
+
+  /// Re-attaches the GPS with new settings; the trip goes on.
+  Future<void> _restartGps() async {
+    await _gps?.cancel();
+    _gps = null;
+    if (_mode == Mode.navigating) _listenGps();
+  }
+
+  void _onFix(Position pos) {
+    if (!mounted) return;
+    final here = GeoPoint(pos.latitude, pos.longitude);
+    final now = DateTime.now();
+    final route = _route;
+    final track = _track;
+    final added = track?.add(here, pos.accuracy, now) ?? false;
+    if (route == null && _waypoints.isEmpty) {
+      // Quick start: the first fix is the start.
+      _waypoints.add(here);
+      unawaited(_redraw());
+    }
+    final progress = route?.progressOf(here);
+    // With a route: along the route. Without: the distance paddled.
+    final along = progress?.alongM ?? track?.lengthM ?? 0;
+    _tripStart ??= TripStart(now, along);
+    _tripStart!.addFix(along, now);
+    _groupStore.saveTripStart(_tripStart);
+    if (added) {
+      unawaited(_drawTrack());
+      final at = _trackSavedAt;
+      if (at == null || now.difference(at) > const Duration(seconds: 20)) {
+        _trackSavedAt = now;
+        _trackStore.save(track);
+      }
+    }
+    setState(() {
+      _progress = progress;
+      _gpsAccuracyM = pos.accuracy;
+      _speedNowKmh = pos.speed >= 0 && pos.accuracy <= kTrackMaxAccuracyM ? pos.speed * 3.6 : null;
+      _pendingReport = PositionReport(
+        position: here,
+        accuracyM: pos.accuracy,
+        alongM: along,
+        remainingM: progress?.remainingM,
+        avgSpeedKmh: _movingSpeed(along),
+        startedAt: _tripStart!.startedAt,
+        positionAt: now,
+      );
+    });
+    _map?.animateCamera(CameraUpdate.newLatLng(LatLng(pos.latitude, pos.longitude)));
+  }
+
+  /// After a restart: goes on with the track the app was recording.
+  Future<void> _resumeTrack(TrackRecorder track) async {
+    final last = track.lastAt ?? track.startedAt;
+    final stale = DateTime.now().difference(last) > GroupStore.tripMaxAge;
+    final otherRoute = track.routeId != null && track.routeId != _saved?.id;
+    _track = track;
+    if (stale || otherRoute) {
+      // An old trip, or another route is open: just keep the track.
+      await _finishTrack();
+      if (mounted) setState(() {});
+      return;
+    }
+    if (track.routeId == null) {
+      final start = track.plannedStart ?? track.start;
+      setState(() {
+        _saved = null;
+        _route = null;
+        _waypoints
+          ..clear()
+          ..addAll([?start]);
+      });
+    }
+    await _startNavigation(quick: true);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Продолжаю запись трека: уже ${formatKm(track.lengthM)}')),
+      );
+    }
+  }
+
+  /// Saves the recorded track to "Мои маршруты". Returns it, or null when
+  /// there was nothing worth keeping.
+  Future<SavedRoute?> _finishTrack() async {
+    final track = _track;
+    if (track == null) return null;
+    _track = null;
+    _trackLine = null;
+    await _trackStore.save(null);
+    if (track.points.length < 2 || track.lengthM < 100) return null;
+    final all = await _store.all();
+    final plan = track.routeId == null ? null : all.where((r) => r.id == track.routeId).firstOrNull;
+    final moving = _tripStart?.moving;
+    final movingKmh = moving == null ? null : movingSpeedKmh(distanceM: track.lengthM, movingTime: moving);
+    final current = await _store.load();
+    final saved = await _store.save(SavedRoute(
+      waypoints: [track.points.first, track.points.last],
+      line: List.of(track.points),
+      speedKmh: (movingKmh ?? _speedKmh).clamp(2.0, 8.0),
+      name: plan == null || plan.isOpenEnded ? null : 'Трек: ${plan.title}',
+      recorded: true,
+      tripStartedAt: track.startedAt,
+      tripFinishedAt: track.lastAt ?? DateTime.now(),
+      movingSeconds: moving?.inSeconds,
+    ));
+    // save() opens the track; keep the open plan open.
+    if (current != null) {
+      await _store.select(current.id!);
+    } else {
+      await _store.clear();
+    }
+    _routesChanged();
+    return saved;
+  }
+
+  Future<void> _confirmFinish() async {
+    final km = _track?.lengthM ?? 0;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Закончить сплав?'),
+        content: Text(km >= 100
+            ? 'Трек ${formatKm(km)} сохранится в «Мои маршруты».'
+            : 'Трек пока слишком короткий, сохранять нечего.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Плывём дальше')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Закончить')),
+        ],
+      ),
+    );
+    if (ok == true) await _stopNavigation();
   }
 
   LocationSettings _locationSettings() {
@@ -655,10 +890,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     } else {
       await WakelockPlus.disable();
     }
-    if (gpsChanged) {
-      await _stopNavigation();
-      await _startNavigation();
-    }
+    if (gpsChanged) await _restartGps();
   }
 
   void _openPowerSheet() {
@@ -736,34 +968,53 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     );
   }
 
+  /// Ends the trip: the GPS stops and the track goes to "Мои маршруты".
   Future<void> _stopNavigation() async {
     await _gps?.cancel();
     _gps = null;
     await WakelockPlus.disable();
-    if (mounted) {
-      setState(() {
-        _mode = Mode.planning;
-        _progress = null;
-      });
+    final wasNavigating = _mode == Mode.navigating;
+    final track = await _finishTrack();
+    await _resetTripStart();
+    if (!mounted) return;
+    setState(() {
+      _mode = Mode.planning;
+      _progress = null;
+      _speedNowKmh = null;
+      // A trip with no finish: show what was paddled.
+      if (track != null && _group == null && _route == null) {
+        _show(track);
+      }
+    });
+    if (track != null && _saved?.id == track.id) {
+      await _store.select(track.id!);
+      await _redraw(fit: true);
+    } else if (wasNavigating) {
+      await _redraw();
+    }
+    if (track != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Трек ${formatKm(track.lengthM)} сохранён в «Мои маршруты»'),
+      ));
     }
   }
 
-  double? _averageSpeed(RouteProgress p, DateTime now) {
+  double? _averageSpeed(double alongM, DateTime now) {
     final start = _tripStart;
     if (start == null) return null;
     return averageSpeedKmh(
       alongAtStartM: start.alongAtStartM,
-      alongNowM: p.alongM,
+      alongNowM: alongM,
       startedAt: start.startedAt,
       now: now,
     );
   }
 
   /// Speed while actually paddling, stops (lunch, shore) left out.
-  double? _movingSpeed(RouteProgress p) {
+  double? _movingSpeed(double alongM) {
     final start = _tripStart;
     if (start == null) return null;
-    return movingSpeedKmh(distanceM: p.alongM - start.alongAtStartM, movingTime: start.moving);
+    return movingSpeedKmh(distanceM: alongM - start.alongAtStartM, movingTime: start.moving);
   }
 
   // ---------- Group trip ----------
@@ -902,12 +1153,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       }
     });
     await _store.select(saved.id!);
+    // The navigator reads the route on every GPS point: nothing to restart.
     await _redraw(fit: _mode == Mode.planning);
-    if (_mode == Mode.navigating) {
-      // Re-attach the GPS stream to the new route.
-      await _stopNavigation();
-      await _startNavigation();
-    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Ведущий обновил маршрут группы')),
@@ -1074,7 +1321,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   /// Stores the group's route in "Мои маршруты" under the group's own id.
   Future<SavedRoute?> _saveGroupRoute(Membership g, Map<String, dynamic> json, {int? offlineRegionId}) async {
     final fromGroup = SavedRoute.fromJson(json);
-    if (fromGroup.line.length < 2) return null;
+    if (!fromGroup.isUsable) return null;
     final previous = (await _store.all()).where((r) => r.id == g.routeId).firstOrNull;
     final current = await _store.load();
     final saved = await _store.save(SavedRoute(
@@ -1467,7 +1714,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
               if (g.leaderId == _me?.memberId && openRoute != null && openRoute.id != g.routeId)
                 PopupMenuItem(
                   value: 'route',
-                  child: Text('Дать группе открытый маршрут (${formatKm(openRoute.lengthM)})'),
+                  child: Text('Дать группе открытый маршрут (${_routeSize(openRoute)})'),
                 ),
               if (g.leaderId == _me?.memberId) ...[
                 const PopupMenuItem(value: 'date', child: Text('Даты сплава')),
@@ -1500,7 +1747,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       Text('Новая группа (я ведущий)', style: t.titleMedium),
       Text(openRoute == null
           ? 'Сначала открой или построй маршрут: группа получит его.'
-          : 'Группа получит открытый маршрут: ${openRoute.title}, ${formatKm(openRoute.lengthM)}. '
+          : 'Группа получит открытый маршрут: ${openRoute.title}, ${_routeSize(openRoute)}. '
               'Другие маршруты и группы это не изменит.'),
       TextField(
         controller: nameController,
@@ -1571,7 +1818,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     if (_group != null) await _closeGroup();
     if (_mode == Mode.navigating) await _stopNavigation();
     final opened = await _store.select(r.id!);
-    if (opened == null || opened.line.length < 2) return;
+    if (opened == null || !opened.isUsable) return;
     if (opened.id != _saved?.id) await _resetTripStart();
     setState(() => _show(opened));
     await _redraw(fit: true);
@@ -1673,7 +1920,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                   if (routes.isEmpty)
                     const Padding(
                       padding: EdgeInsets.fromLTRB(20, 0, 20, 20),
-                      child: Text('Пока пусто. Тапни по реке старт и финиш, и маршрут сохранится здесь.'),
+                      child: Text('Пока пусто. Тапни по реке старт и финиш, и маршрут сохранится здесь. '
+                          'Треки сплавов тоже попадают сюда.'),
                     )
                   else
                     Flexible(
@@ -1684,12 +1932,22 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                             ListTile(
                               selected: r.id == _saved?.id,
                               leading: Icon(
-                                r.hasOfflineMap ? Icons.offline_pin : Icons.cloud_outlined,
-                                color: r.hasOfflineMap ? Colors.green.shade700 : null,
+                                r.recorded
+                                    ? Icons.timeline
+                                    : r.hasOfflineMap
+                                        ? Icons.offline_pin
+                                        : Icons.cloud_outlined,
+                                color: r.recorded
+                                    ? Colors.deepOrange
+                                    : r.hasOfflineMap
+                                        ? Colors.green.shade700
+                                        : null,
                               ),
                               title: Text(r.title),
-                              subtitle: Text('${formatKm(r.lengthM)} · '
-                                  '${r.hasOfflineMap ? 'карта скачана' : 'карта не скачана, нужен интернет'}'),
+                              subtitle: Text(r.recorded
+                                  ? _trackSummary(r)
+                                  : '${_routeSize(r)} · '
+                                      '${r.hasOfflineMap ? 'карта скачана' : 'карта не скачана, нужен интернет'}'),
                               onTap: () {
                                 Navigator.pop(ctx);
                                 _openRoute(r);
@@ -1740,22 +1998,28 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
             annotationOrder: const [AnnotationType.line, AnnotationType.circle],
           ),
           SafeArea(child: Padding(padding: const EdgeInsets.all(12), child: _topCard())),
-          if (_route != null)
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_group != null) _groupPanel(),
-                      _mode == Mode.navigating ? _navPanel() : _planPanel(),
-                    ],
-                  ),
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_group != null) _groupPanel(),
+                    if (_mode == Mode.navigating)
+                      _navPanel()
+                    else if (_route != null)
+                      _planPanel()
+                    else if (_startOnly)
+                      _startOnlyPanel()
+                    else if (_waypoints.isEmpty && _group == null)
+                      _quickStartPanel(),
+                  ],
                 ),
               ),
             ),
+          ),
           if (_busy) const Center(child: CircularProgressIndicator()),
         ],
       ),
@@ -1766,18 +2030,24 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     final String text;
     if (_error != null) {
       text = _error!;
+    } else if (_mode == Mode.navigating && _route == null) {
+      text = 'Пишу трек: км, время и скорость. Финиш не нужен';
     } else if (_mode == Mode.navigating) {
       text = 'Навигатор: держи телефон с GPS, экран не гаснет';
     } else if (_isFollower) {
       text = 'Группа «${_group!.name}»: маршрут от ведущего';
+    } else if (_group != null && _startOnly) {
+      text = 'Группа «${_group!.name}»: старт без финиша. Тапни по реке, если решишь, где финиш';
     } else if (_group != null) {
       text = 'Группа «${_group!.name}»: ты ведущий. Крестик закроет группу, она останется в списке';
     } else if (_waypoints.isEmpty) {
       text = 'Тапни по реке, где начинаешь сплав, или открой сохранённый маршрут';
     } else if (_route == null) {
-      text = 'Теперь тапни по реке, где финиш';
+      text = 'Тапни по реке, где финиш. Или плыви без финиша: «Навигатор»';
     } else if (_editing) {
       text = 'Тапни по реке, где должен пройти маршрут. Маршрут перестроится через эту точку.';
+    } else if (_saved?.recorded ?? false) {
+      text = 'Это трек прошлого сплава. Новый тап по карте начнёт новый маршрут';
     } else {
       text = 'Новый тап по карте начнёт новый маршрут';
     }
@@ -1834,7 +2104,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
               Text(_saved!.title, style: Theme.of(context).textTheme.labelLarge),
             Text(formatKm(route.lengthM),
                 style: Theme.of(context).textTheme.displaySmall),
-            Text('по руслу · ${formatDuration(route.lengthM, _speedKmh)} при ${_speedKmh.toStringAsFixed(1)} км/ч'),
+            if (_saved?.recorded ?? false)
+              Text(_trackSummary(_saved!))
+            else
+              Text('по руслу · ${formatDuration(route.lengthM, _speedKmh)} при ${_speedKmh.toStringAsFixed(1)} км/ч'),
             if (_routeWarning != null)
               Container(
                 margin: const EdgeInsets.only(top: 8),
@@ -1845,7 +2118,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                 ),
                 child: Text(_routeWarning!),
               ),
-            if (!_isFollower) _correctionControls(),
+            if (!_isFollower && !(_saved?.recorded ?? false)) _correctionControls(),
             Slider(
               value: _speedKmh,
               min: 2,
@@ -1947,7 +2220,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   String _etaLine(RouteProgress p) {
     final now = DateTime.now();
-    final moving = _movingSpeed(p);
+    final moving = _movingSpeed(p.alongM);
     final speed = moving ?? _speedKmh;
     final left = timeFor(p.remainingM, speed);
     final how = moving == null
@@ -1958,12 +2231,12 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   String _kmh(double v) => v.toStringAsFixed(1).replaceAll('.', ',');
 
-  String _elapsedLine(RouteProgress? p) {
+  String _elapsedLine(double? alongM) {
     final now = DateTime.now();
     final start = _tripStart!;
     final elapsed = now.difference(start.startedAt);
     final stopped = start.stoppedAt(now);
-    final avg = p == null ? null : _averageSpeed(p, now);
+    final avg = alongM == null ? null : _averageSpeed(alongM, now);
     final parts = [
       'в пути ${formatElapsed(elapsed)}',
       if (stopped.inMinutes >= 1) 'стоянки ${formatElapsed(stopped)}',
@@ -2073,10 +2346,23 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     );
   }
 
-  Widget _navPanel() {
-    final route = _route!;
-    final p = _progress;
-    final offRoute = p != null && p.offRouteM > 150;
+  /// "16.12, 10:05–14:30 · на ходу 3 ч 10 мин · 4,1 км/ч" for a recorded track.
+  String _trackSummary(SavedRoute r) {
+    final from = r.tripStartedAt;
+    final to = r.tripFinishedAt;
+    final moving = r.movingSeconds == null ? null : Duration(seconds: r.movingSeconds!);
+    final speed = moving == null ? null : movingSpeedKmh(distanceM: r.lengthM, movingTime: moving);
+    return [
+      formatKm(r.lengthM),
+      if (from != null && to != null) '${formatClock(from)}–${formatClock(to)}',
+      if (moving != null && moving.inMinutes >= 1) 'на ходу ${formatElapsed(moving)}',
+      if (speed != null) '${_kmh(speed)} км/ч',
+    ].join(' · ');
+  }
+
+  /// A plan with only a start: paddle until tired, no finish.
+  Widget _startOnlyPanel() {
+    final t = Theme.of(context).textTheme;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -2084,25 +2370,129 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Осталось до финиша', style: Theme.of(context).textTheme.labelLarge),
-            Text(p == null ? 'Ищу GPS…' : formatKm(p.remainingM),
-                style: Theme.of(context).textTheme.displayMedium),
-            if (p != null) ...[
-              Text(_etaLine(p)),
-              Text('пройдено ${formatKm(p.alongM)} из ${formatKm(route.lengthM)}'),
+            if (_saved != null) Text(_saved!.title, style: t.labelLarge),
+            Text('Старт без финиша', style: t.headlineSmall),
+            const SizedBox(height: 4),
+            Text(_isFollower
+                ? 'Ведущий поставил только старт. Навигатор покажет пройденные км, время и скорость, трек сохранится.'
+                : 'Знаешь, где финиш? Тапни по реке, и км посчитаются. '
+                    'Нет? Жми «Навигатор»: он покажет пройденные км, время и скорость, а трек сохранится.'),
+            if (_offlineProgress != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: LinearProgressIndicator(value: _offlineProgress! / 100),
+              ),
+            if (_offlineDone != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_offlineDone!),
+              ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: Icon(_saved?.hasOfflineMap ?? false ? Icons.offline_pin : Icons.download),
+                    label: Text(_saved?.hasOfflineMap ?? false ? 'Карта скачана' : 'Карта офлайн'),
+                    onPressed: _offlineProgress == null ? _downloadOffline : null,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.navigation),
+                    label: const Text('Навигатор'),
+                    onPressed: _busy ? null : _startNavigation,
+                  ),
+                ),
+              ],
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                icon: const Icon(Icons.battery_saver),
+                label: const Text('Экономия батареи'),
+                onPressed: _openPowerSheet,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// No plan at all: arrive, tap, paddle.
+  Widget _quickStartPanel() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+        child: Row(
+          children: [
+            const Expanded(
+              child: Text('Уже на воде? Начни без планирования, трек пойдёт с того места, где ты сейчас.'),
+            ),
+            const SizedBox(width: 12),
+            FilledButton.icon(
+              icon: const Icon(Icons.play_arrow),
+              label: const Text('Старт'),
+              onPressed: _busy ? null : _quickStart,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _navPanel() {
+    final route = _route;
+    final p = _progress;
+    final track = _track;
+    final t = Theme.of(context).textTheme;
+    final offRoute = p != null && p.offRouteM > 150;
+    final paddled = track?.lengthM ?? 0;
+    final moving = route == null ? _movingSpeed(paddled) : null;
+    final start = _waypoints.isEmpty ? null : _waypoints.first;
+    final here = track == null || track.points.isEmpty ? null : track.points.last;
+    final speedParts = [
+      if (moving != null) 'на ходу ${_kmh(moving)} км/ч',
+      if (_speedNowKmh != null) 'сейчас ${_kmh(_speedNowKmh!)} км/ч',
+    ];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (route != null) ...[
+              Text('Осталось до финиша', style: t.labelLarge),
+              Text(p == null ? 'Ищу GPS…' : formatKm(p.remainingM), style: t.displayMedium),
+              if (p != null) ...[
+                Text(_etaLine(p)),
+                Text('пройдено ${formatKm(p.alongM)} из ${formatKm(route.lengthM)}'),
+              ],
+            ] else ...[
+              Text('Пройдено', style: t.labelLarge),
+              Text(_gpsAccuracyM == null && paddled == 0 ? 'Ищу GPS…' : formatKm(paddled), style: t.displayMedium),
+              if (start != null && here != null && distanceM(start, here) >= 200)
+                Text('от старта по прямой ${formatKm(distanceM(start, here))}'),
             ],
             if (_tripStart != null)
-              Text(_elapsedLine(p)),
+              Text(_elapsedLine(route == null ? paddled : p?.alongM)),
+            if (speedParts.isNotEmpty) Text(speedParts.join(' · ')),
             if (offRoute)
               Text('Ты в ${formatKm(p.offRouteM)} от маршрута',
                   style: const TextStyle(color: Colors.red)),
             if (_gpsAccuracyM != null)
-              Text('Точность GPS ±${_gpsAccuracyM!.round()} м',
-                  style: Theme.of(context).textTheme.bodySmall),
+              Text('Точность GPS ±${_gpsAccuracyM!.round()} м · трек пишется', style: t.bodySmall),
             const SizedBox(height: 8),
             Row(
               children: [
-                OutlinedButton(onPressed: _stopNavigation, child: const Text('Завершить')),
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.flag),
+                  label: const Text('Финиш'),
+                  onPressed: _confirmFinish,
+                ),
                 const Spacer(),
                 TextButton.icon(
                   icon: const Icon(Icons.battery_saver),
