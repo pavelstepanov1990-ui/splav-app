@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'auth_api.dart';
 import 'auth_service.dart';
+import 'avatar.dart';
+import 'profile.dart';
+import 'profile_page.dart';
 import 'social_sign_in.dart';
 
 /// "Аккаунт": sign in or create an account, or see who is signed in.
 class AccountPage extends StatefulWidget {
-  const AccountPage({
+  AccountPage({
     super.key,
     required this.auth,
     required this.social,
@@ -14,7 +19,11 @@ class AccountPage extends StatefulWidget {
     required this.syncNow,
     required this.lastSync,
     required this.onSignedOut,
-  });
+    ProfileApi? profiles,
+  }) : profiles = profiles ?? ProfileApi();
+
+  /// Photo and "about me".
+  final ProfileApi profiles;
 
   final AuthService auth;
   final SocialSignIn social;
@@ -39,6 +48,43 @@ class _AccountPageState extends State<AccountPage> {
   bool _busy = false;
   String? _error;
   String? _info;
+  Profile? _profile;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProfile();
+  }
+
+  Future<void> _loadProfile() async {
+    final s = _auth.session;
+    if (s == null) return;
+    final cached = await widget.profiles.cached(s.userId);
+    if (mounted && cached != null) setState(() => _profile = cached);
+    try {
+      final token = await _auth.accessToken();
+      if (token == null) return;
+      final p = await widget.profiles.load(token, s.userId);
+      if (mounted) setState(() => _profile = p);
+    } on Object {
+      // Offline or no table yet: the profile screen explains.
+    }
+  }
+
+  Future<void> _openProfile() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ProfilePage(
+          auth: _auth,
+          api: widget.profiles,
+          onSaved: (p) async {
+            if (mounted) setState(() => _profile = p);
+            await widget.onSignedIn();
+          },
+        ),
+      ),
+    );
+  }
 
   AuthService get _auth => widget.auth;
 
@@ -72,6 +118,7 @@ class _AccountPageState extends State<AccountPage> {
   Future<void> _done(AuthSession s) async {
     await _auth.signedInWith(s);
     await widget.onSignedIn();
+    unawaited(_loadProfile());
   }
 
   Future<void> _emailSubmit() => _run(() async {
@@ -225,10 +272,20 @@ class _AccountPageState extends State<AccountPage> {
     return [
       ListTile(
         contentPadding: EdgeInsets.zero,
-        leading: const CircleAvatar(child: Icon(Icons.person)),
-        title: Text(s.label, style: theme.textTheme.titleLarge),
+        leading: UserAvatar(
+          url: _profile?.avatarPath == null ? null : widget.profiles.urlOf(_profile!.avatarPath!),
+          name: _profile?.name ?? s.label,
+          radius: 24,
+        ),
+        title: Text(_profile?.name ?? s.label, style: theme.textTheme.titleLarge),
         subtitle: Text([if (s.email != null && s.email != s.label) s.email!, 'вход $via'].join(' · ')),
-        trailing: IconButton(tooltip: 'Изменить имя', icon: const Icon(Icons.edit_outlined), onPressed: _editName),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: _openProfile,
+      ),
+      OutlinedButton.icon(
+        icon: const Icon(Icons.badge_outlined),
+        label: const Text('Профиль: фото и о себе'),
+        onPressed: _openProfile,
       ),
       const Divider(),
       ListTile(
@@ -257,6 +314,8 @@ class _AccountPageState extends State<AccountPage> {
         onPressed: () => _run(() async {
           await widget.social.signOut();
           await _auth.signOut();
+          await widget.profiles.forget();
+          _profile = null;
           await widget.onSignedOut();
           _info = 'Ты вышел. Маршруты остались на телефоне.';
         }),
@@ -270,33 +329,13 @@ class _AccountPageState extends State<AccountPage> {
     ];
   }
 
-  Future<void> _editName() async {
-    final controller = TextEditingController(text: _auth.session?.name ?? '');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Имя в группах'),
-        content: TextField(controller: controller, autofocus: true, textCapitalization: TextCapitalization.words),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, controller.text.trim()), child: const Text('Сохранить')),
-        ],
-      ),
-    );
-    if (name == null || name.isEmpty) return;
-    await _run(() async {
-      await _auth.updateName(name);
-      await widget.onSignedIn();
-    });
-  }
-
   Future<void> _confirmDelete() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Удалить аккаунт?'),
         content: const Text(
-          'Аккаунт и маршруты в облаке удалятся навсегда. '
+          'Аккаунт, профиль с фото и маршруты в облаке удалятся навсегда. '
           'Маршруты на этом телефоне останутся.',
         ),
         actions: [
@@ -311,7 +350,12 @@ class _AccountPageState extends State<AccountPage> {
     );
     if (ok != true) return;
     await _run(() async {
+      final photo = _profile?.avatarPath;
+      final token = await _auth.accessToken();
+      if (photo != null && token != null) await widget.profiles.deleteAvatar(token, photo);
       await _auth.deleteAccount();
+      await widget.profiles.forget();
+      _profile = null;
       await widget.social.signOut();
       await widget.onSignedOut();
       _info = 'Аккаунт удалён';

@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import 'geo.dart';
 import 'group_config.dart';
+import 'profile.dart';
 
 /// One member of a trip group, as the server last heard from them.
 class MemberStatus {
@@ -407,6 +408,12 @@ class GroupApi {
     // 404/400 "not found": already gone.
     if (response.statusCode < 300 || response.statusCode == 404 || response.statusCode == 400) return;
     throw GroupException(_explain(utf8.decode(response.bodyBytes)));
+  }
+
+  /// Photos and "about me" of members who signed in (supabase/profiles.sql).
+  Future<List<MemberProfile>> memberProfiles(String code, String memberId, String token) async {
+    final j = await _rpc('trip_member_profiles', {'p_code': code, 'p_member_id': memberId, 'p_token': token});
+    return [for (final m in (j as List? ?? const [])) MemberProfile.fromJson(m as Map<String, dynamic>)];
   }
 
   /// Link to a photo or video of the group.

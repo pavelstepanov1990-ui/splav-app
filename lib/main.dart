@@ -10,6 +10,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'src/account_page.dart';
 import 'src/auth_service.dart';
+import 'src/avatar.dart';
 import 'src/brouter.dart';
 import 'src/chat_page.dart';
 import 'src/geo.dart';
@@ -17,6 +18,7 @@ import 'src/group_chat.dart';
 import 'src/group_api.dart';
 import 'src/group_store.dart';
 import 'src/power_settings.dart';
+import 'src/profile.dart';
 import 'src/route_store.dart';
 import 'src/route_sync.dart';
 import 'src/social_sign_in.dart';
@@ -110,6 +112,13 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   Timer? _routeSyncTimer;
   bool _routeSyncing = false;
   DateTime? _lastRouteSync;
+
+  // Photos and "about me" of the open group's members.
+  final _profileCache = MemberProfileCache();
+  Map<String, MemberProfile> _profiles = {};
+  String? _profilesCode;
+  DateTime? _profilesAt;
+  int _profilesCount = 0;
 
   // Group trip.
   late final _groupApi = GroupApi(accessToken: _auth.accessToken);
@@ -244,6 +253,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
             _me = await _groupStore.identity();
           }
           await _syncRoutes();
+          unawaited(_refreshProfiles(force: true));
         },
         syncNow: _syncRoutes,
         lastSync: () => _lastRouteSync,
@@ -807,6 +817,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       });
       await _drawMembers();
       if (_chat.code == group.code) unawaited(_chat.sync());
+      unawaited(_refreshProfiles());
     } on GroupException catch (e) {
       if (mounted) setState(() => _groupNote = e.message);
     } on Object {
@@ -817,6 +828,63 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     } finally {
       _syncing = false;
     }
+  }
+
+  /// Gets members' photos and "about me" now and then (they rarely change).
+  Future<void> _refreshProfiles({bool force = false}) async {
+    final group = _group;
+    final me = _me;
+    if (group == null || me == null) return;
+    if (_profilesCode != group.code) {
+      _profilesCode = group.code;
+      _profilesAt = null;
+      final cached = await _profileCache.load(group.code);
+      if (mounted && _group?.code == group.code) setState(() => _profiles = cached);
+    }
+    final count = _groupStatus?.members.length ?? 0;
+    final at = _profilesAt;
+    if (!force &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(minutes: 10) &&
+        count == _profilesCount) {
+      return;
+    }
+    // Someone joined, or 10 minutes passed.
+    _profilesAt = DateTime.now();
+    _profilesCount = count;
+    try {
+      final list = await _groupApi.memberProfiles(group.code, me.memberId, me.token);
+      await _profileCache.save(group.code, list);
+      if (!mounted || _group?.code != group.code) return;
+      setState(() => _profiles = {for (final p in list) p.memberId: p});
+    } on Object {
+      // No network, or profiles.sql not applied yet: names still work.
+    }
+  }
+
+  String? _avatarUrlOf(String memberId) {
+    final path = _profiles[memberId]?.avatarPath;
+    return path == null ? null : avatarUrl(path);
+  }
+
+  Widget _memberAvatar(MemberStatus m, {double radius = 16}) =>
+      UserAvatar(url: _avatarUrlOf(m.memberId), name: m.name, color: _memberColor(m), radius: radius);
+
+  void _showMember(String memberId, String name) {
+    final m = _groupStatus?.members.where((x) => x.memberId == memberId).firstOrNull;
+    final p = _profiles[memberId];
+    showMemberProfile(
+      context,
+      name: p?.name ?? m?.name ?? name,
+      profile: p,
+      avatarUrl: _avatarUrlOf(memberId),
+      color: m == null ? null : _memberColor(m),
+      note: memberId == _me?.memberId
+          ? 'Это ты. Фото и «о себе» меняются в Аккаунте.'
+          : memberId == _groupStatus?.leaderId
+              ? 'Ведущий'
+              : null,
+    );
   }
 
   /// Loads the leader's (new) route onto this phone.
@@ -1296,7 +1364,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            leading: CircleAvatar(radius: 8, backgroundColor: _memberColor(m)),
+            leading: _memberAvatar(m),
+            onTap: () => _showMember(m.memberId, m.name),
             title: Text(m.memberId == _me?.memberId
                 ? '${m.name} (ты)'
                 : m.memberId == status.leaderId
@@ -1912,7 +1981,21 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     await _chat.open(group.code, me);
     if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => ChatPage(chat: _chat, groupName: group.name, isLeader: _isLeader),
+      builder: (_) => ChatPage(
+        chat: _chat,
+        groupName: group.name,
+        isLeader: _isLeader,
+        avatarOf: (id, name) {
+          final m = _groupStatus?.members.where((x) => x.memberId == id).firstOrNull;
+          return UserAvatar(
+            url: _avatarUrlOf(id),
+            name: name,
+            color: m == null ? null : _memberColor(m),
+            radius: 14,
+          );
+        },
+        onTapMember: _showMember,
+      ),
     ));
   }
 

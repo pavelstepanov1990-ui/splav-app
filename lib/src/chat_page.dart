@@ -10,7 +10,20 @@ import 'trip_stats.dart';
 
 /// The chat screen of the open group.
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, required this.chat, required this.groupName, this.isLeader = false});
+  const ChatPage({
+    super.key,
+    required this.chat,
+    required this.groupName,
+    this.isLeader = false,
+    this.avatarOf,
+    this.onTapMember,
+  });
+
+  /// Photo (or letter) of the author shown next to others' messages.
+  final Widget Function(String memberId, String name)? avatarOf;
+
+  /// Opens the author's profile.
+  final void Function(String memberId, String name)? onTapMember;
 
   final GroupChat chat;
   final String groupName;
@@ -167,9 +180,11 @@ class _ChatPageState extends State<ChatPage> {
                   ? const Center(
                       child: Padding(
                         padding: EdgeInsets.all(24),
-                        child: Text('Сообщений пока нет. Можно писать, слать фото и короткие видео. '
-                            'Без сети всё подождёт в телефоне и уйдёт, когда появится связь.',
-                            textAlign: TextAlign.center),
+                        child: Text(
+                          'Сообщений пока нет. Можно писать, слать фото и короткие видео. '
+                          'Без сети всё подождёт в телефоне и уйдёт, когда появится связь.',
+                          textAlign: TextAlign.center,
+                        ),
                       ),
                     )
                   : ListView.builder(
@@ -182,44 +197,61 @@ class _ChatPageState extends State<ChatPage> {
                         final when = m.pending
                             ? (m.media != null && !m.media!.uploaded ? 'ждёт сети, файл не отправлен' : 'ждёт сети')
                             : '${formatClock(m.writtenAt)}${_dayNote(m.writtenAt)}';
-                        return Align(
-                          alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-                          child: GestureDetector(
-                            onLongPress: m.pending
-                                ? () => _askCancel(m)
-                                : chat.canDelete(m, isLeader: widget.isLeader)
-                                    ? () => _askDelete(m)
-                                    : null,
-                            child: Container(
-                              constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
-                              margin: const EdgeInsets.symmetric(vertical: 3),
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: mine ? scheme.primaryContainer : scheme.surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (!mine) Text(m.name, style: t.labelMedium?.copyWith(color: scheme.primary)),
-                                  if (m.media != null)
-                                    Padding(
-                                      padding: const EdgeInsets.symmetric(vertical: 4),
-                                      child: ChatMediaTile(chat: chat, media: m.media!),
-                                    ),
-                                  if (m.body.isNotEmpty) Text(m.body, style: t.bodyLarge),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (m.pending) const Icon(Icons.schedule, size: 12),
-                                      if (m.pending) const SizedBox(width: 4),
-                                      Text(when, style: t.bodySmall),
-                                    ],
+                        final avatar = mine ? null : widget.avatarOf?.call(m.memberId, m.name);
+                        final bubble = GestureDetector(
+                          onLongPress: m.pending
+                              ? () => _askCancel(m)
+                              : chat.canDelete(m, isLeader: widget.isLeader)
+                              ? () => _askDelete(m)
+                              : null,
+                          child: Container(
+                            constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
+                            margin: const EdgeInsets.symmetric(vertical: 3),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: mine ? scheme.primaryContainer : scheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (!mine) Text(m.name, style: t.labelMedium?.copyWith(color: scheme.primary)),
+                                if (m.media != null)
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 4),
+                                    child: ChatMediaTile(chat: chat, media: m.media!),
                                   ),
-                                ],
-                              ),
+                                if (m.body.isNotEmpty) Text(m.body, style: t.bodyLarge),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (m.pending) const Icon(Icons.schedule, size: 12),
+                                    if (m.pending) const SizedBox(width: 4),
+                                    Text(when, style: t.bodySmall),
+                                  ],
+                                ),
+                              ],
                             ),
                           ),
+                        );
+                        return Align(
+                          alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                          child: avatar == null
+                              ? bubble
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    GestureDetector(
+                                      onTap: () => widget.onTapMember?.call(m.memberId, m.name),
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(right: 6, bottom: 4),
+                                        child: avatar,
+                                      ),
+                                    ),
+                                    Flexible(child: bubble),
+                                  ],
+                                ),
                         );
                       },
                     ),
@@ -267,14 +299,16 @@ class _ChatPageState extends State<ChatPage> {
     final what = m.media == null
         ? 'сообщение'
         : m.media!.kind == MediaKind.video
-            ? 'видео'
-            : 'фото';
+        ? 'видео'
+        : 'фото';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(mine ? 'Удалить $what у всех?' : 'Удалить $what от ${m.name} у всех?'),
-        content: const Text('Оно пропадёт у всех участников группы, файл сотрётся с сервера. '
-            'Без сети пропадёт здесь сразу, у остальных — когда появится связь.'),
+        content: const Text(
+          'Оно пропадёт у всех участников группы, файл сотрётся с сервера. '
+          'Без сети пропадёт здесь сразу, у остальных — когда появится связь.',
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
           FilledButton(
