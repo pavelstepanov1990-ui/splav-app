@@ -21,6 +21,32 @@ double? averageSpeedKmh({
   return done / 1000.0 / (elapsed.inSeconds / 3600.0);
 }
 
+/// Slower than this along the route counts as a stop (lunch, shore, toilet).
+const double kStopSpeedKmh = 0.8;
+
+/// A gap between GPS fixes longer than this is a stop, whatever the distance:
+/// the phone was off or out of GPS, so the speed in between is unknown.
+const Duration kMaxMovingGap = Duration(minutes: 10);
+
+/// How much of the time between two GPS fixes was spent moving.
+Duration movingPart({
+  required double fromAlongM,
+  required DateTime fromAt,
+  required double toAlongM,
+  required DateTime toAt,
+}) {
+  final dt = toAt.difference(fromAt);
+  if (dt <= Duration.zero || dt > kMaxMovingGap) return Duration.zero;
+  final kmh = (toAlongM - fromAlongM) / 1000.0 / (dt.inMilliseconds / 3600000.0);
+  return kmh >= kStopSpeedKmh ? dt : Duration.zero;
+}
+
+/// Speed over the time actually spent moving, in km/h, stops left out.
+double? movingSpeedKmh({required double distanceM, required Duration movingTime}) {
+  if (movingTime < kMinStatsTime || distanceM < kMinStatsDistanceM) return null;
+  return distanceM / 1000.0 / (movingTime.inMilliseconds / 3600000.0);
+}
+
 /// Time to cover [metres] at [speedKmh].
 Duration timeFor(double metres, double speedKmh) {
   if (speedKmh <= 0) return Duration.zero;

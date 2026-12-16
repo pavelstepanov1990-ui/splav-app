@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'group_api.dart';
+import 'trip_stats.dart';
 
 /// This phone in group trips: a random id and secret, plus the name others see.
 class Identity {
@@ -41,11 +42,50 @@ class Membership {
       );
 }
 
-/// When this phone started the current trip and where on the route it was.
+/// When this phone started the current trip, where on the route it was,
+/// and how long it has been actually moving (stops left out).
 class TripStart {
-  const TripStart(this.startedAt, this.alongAtStartM);
+  TripStart(this.startedAt, this.alongAtStartM, {Duration? moving, this.lastAlongM, this.lastAt})
+      : moving = moving ?? Duration.zero;
+
   final DateTime startedAt;
   final double alongAtStartM;
+  Duration moving;
+  double? lastAlongM;
+  DateTime? lastAt;
+
+  /// Counts the time since the last GPS fix as moving or stopped.
+  void addFix(double alongM, DateTime at) {
+    final fromAlong = lastAlongM;
+    final fromAt = lastAt;
+    if (fromAlong != null && fromAt != null) {
+      moving += movingPart(fromAlongM: fromAlong, fromAt: fromAt, toAlongM: alongM, toAt: at);
+    }
+    lastAlongM = alongM;
+    lastAt = at;
+  }
+
+  /// Time spent stopped since the start.
+  Duration stoppedAt(DateTime now) {
+    final d = now.difference(startedAt) - moving;
+    return d.isNegative ? Duration.zero : d;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'started_at': startedAt.toUtc().toIso8601String(),
+        'along_m': alongAtStartM,
+        'moving_s': moving.inSeconds,
+        'last_along_m': lastAlongM,
+        'last_at': lastAt?.toUtc().toIso8601String(),
+      };
+
+  factory TripStart.fromJson(Map<String, dynamic> j) => TripStart(
+        DateTime.parse(j['started_at'] as String),
+        (j['along_m'] as num).toDouble(),
+        moving: Duration(seconds: (j['moving_s'] as num?)?.toInt() ?? 0),
+        lastAlongM: (j['last_along_m'] as num?)?.toDouble(),
+        lastAt: j['last_at'] is String ? DateTime.tryParse(j['last_at'] as String) : null,
+      );
 }
 
 /// Keeps group data on the phone, so it all survives a restart with no network.
@@ -144,11 +184,7 @@ class GroupStore {
     final raw = prefs.getString(_tripKey);
     if (raw == null) return null;
     try {
-      final j = jsonDecode(raw) as Map<String, dynamic>;
-      final start = TripStart(
-        DateTime.parse(j['started_at'] as String),
-        (j['along_m'] as num).toDouble(),
-      );
+      final start = TripStart.fromJson(jsonDecode(raw) as Map<String, dynamic>);
       if (DateTime.now().difference(start.startedAt) > tripMaxAge) return null;
       return start;
     } on Object {
@@ -161,10 +197,7 @@ class GroupStore {
     if (s == null) {
       await prefs.remove(_tripKey);
     } else {
-      await prefs.setString(_tripKey, jsonEncode({
-        'started_at': s.startedAt.toUtc().toIso8601String(),
-        'along_m': s.alongAtStartM,
-      }));
+      await prefs.setString(_tripKey, jsonEncode(s.toJson()));
     }
   }
 

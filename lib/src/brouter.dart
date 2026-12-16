@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -28,12 +29,45 @@ class BRouterClient {
     final uri = Uri.parse(
       '$baseUrl?lonlats=$lonlats&profile=river&alternativeidx=0&format=geojson',
     );
-    final response = await _client.get(uri).timeout(const Duration(seconds: 30));
-    if (response.statusCode != 200) {
-      throw BRouterException(_explain(response.body));
+    // The public server is sometimes slow or drops a request, so try twice
+    // before telling the user.
+    Object? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await Future<void>.delayed(const Duration(seconds: 2));
+      final http.Response response;
+      try {
+        response = await _client.get(uri).timeout(const Duration(seconds: 60));
+      } on TimeoutException {
+        lastError = BRouterException('Сервер маршрутов долго не отвечает. Попробуй ещё раз через минуту.');
+        continue;
+      } on Object catch (e) {
+        lastError = BRouterException(
+            'Не достучался до сервера маршрутов (brouter.de). Проверь интернет и попробуй ещё раз. ($e)');
+        continue;
+      }
+      if (response.statusCode >= 500 && !_isRoutingError(response.body)) {
+        lastError = BRouterException(
+            'Сервер маршрутов перегружен (ошибка ${response.statusCode}). Попробуй ещё раз через минуту.');
+        continue;
+      }
+      if (response.statusCode != 200) {
+        throw BRouterException(_explain(response.body));
+      }
+      try {
+        return parseGeoJson(response.body);
+      } on Object {
+        throw BRouterException('Сервер маршрутов прислал непонятный ответ. Попробуй ещё раз.');
+      }
     }
-    return parseGeoJson(response.body);
+    throw lastError!;
   }
+
+  static bool _isRoutingError(String body) =>
+      body.contains('not mapped') ||
+      body.contains('no track found') ||
+      body.contains('from-position') ||
+      body.contains('to-position') ||
+      body.contains('via-position');
 
   /// Parses BRouter's GeoJSON answer into route points.
   static List<GeoPoint> parseGeoJson(String body) {

@@ -68,6 +68,9 @@ class _RiverMapPageState extends State<RiverMapPage> {
 
   final List<GeoPoint> _waypoints = [];
   RouteLine? _route;
+
+  /// The open route as stored on the phone (name, offline map).
+  SavedRoute? _saved;
   double _speedKmh = 4.0;
   bool _busy = false;
   String? _error;
@@ -132,22 +135,39 @@ class _RiverMapPageState extends State<RiverMapPage> {
       _groupStatus = status;
       _pendingReport = pending;
       _tripStart = tripStart;
-      if (saved != null && saved.line.length >= 2) {
-        _waypoints
-          ..clear()
-          ..addAll(saved.waypoints);
-        _route = RouteLine(saved.line);
-        _speedKmh = saved.speedKmh;
-      }
+      if (saved != null && saved.line.length >= 2) _show(saved);
     });
     await _redraw(fit: true);
     await _syncGroup();
   }
 
+  /// Puts [saved] on the screen. Call inside setState.
+  void _show(SavedRoute saved) {
+    _saved = saved;
+    _waypoints
+      ..clear()
+      ..addAll(saved.waypoints);
+    _route = RouteLine(saved.line);
+    _speedKmh = saved.speedKmh;
+    _offlineDone = null;
+    _error = null;
+  }
+
   SavedRoute? _currentSavedRoute() {
     final route = _route;
     if (route == null) return null;
-    return SavedRoute(waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh);
+    final base = SavedRoute(waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh);
+    final saved = _saved;
+    if (saved == null) return base;
+    return SavedRoute(
+      waypoints: base.waypoints,
+      line: base.line,
+      speedKmh: _speedKmh,
+      id: saved.id,
+      name: saved.name,
+      createdAt: saved.createdAt,
+      offlineRegionId: saved.offlineRegionId,
+    );
   }
 
   Future<void> _resetTripStart() async {
@@ -231,8 +251,20 @@ class _RiverMapPageState extends State<RiverMapPage> {
     try {
       final line = await _router.riverRoute(_waypoints);
       final route = RouteLine(line);
-      setState(() => _route = route);
-      await _store.save(SavedRoute(waypoints: _waypoints, line: line, speedKmh: _speedKmh));
+      // Waypoints were cleared on the first tap, so this is a new route,
+      // unless the leader rebuilds the group route.
+      final keepId = _isLeader ? _saved?.id : null;
+      final saved = await _store.save(SavedRoute(
+        waypoints: List.of(_waypoints),
+        line: line,
+        speedKmh: _speedKmh,
+        id: keepId,
+        name: keepId == null ? null : _saved?.name,
+      ));
+      setState(() {
+        _route = route;
+        _saved = saved;
+      });
       await _resetTripStart();
       await _redraw(fit: true);
       if (_isLeader) {
@@ -241,9 +273,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
       }
     } on Object catch (e) {
       setState(() {
-        _error = e is BRouterException
-            ? e.message
-            : 'Нет связи с сервером маршрутов. Маршрут строится, когда есть интернет.';
+        _error = e is BRouterException ? e.message : 'Маршрут не построился: $e';
         _waypoints.removeLast();
       });
       await _redraw();
@@ -263,6 +293,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
     setState(() {
       _waypoints.clear();
       _route = null;
+      _saved = null;
       _error = null;
       _offlineDone = null;
     });
@@ -273,15 +304,39 @@ class _RiverMapPageState extends State<RiverMapPage> {
 
   Future<void> _downloadOffline() async {
     final route = _route;
+    final routeId = _saved?.id;
     if (route == null) return;
     final (sw, ne) = route.bounds(padDeg: 0.03);
     setState(() {
       _offlineProgress = 0;
       _offlineDone = null;
     });
+    int? regionId;
+    var finished = false;
+    Future<void> remember() async {
+      if (routeId == null || regionId == null) return;
+      final routes = await _store.all();
+      final r = routes.where((x) => x.id == routeId).firstOrNull;
+      if (r == null) return;
+      final old = r.offlineRegionId;
+      final updated = r.copyWith(offlineRegionId: regionId);
+      final current = await _store.load();
+      await _store.save(updated);
+      // save() opens the route; keep the one that is open now.
+      if (current != null && current.id != routeId) await _store.select(current.id!);
+      if (old != null && old != regionId) {
+        try {
+          await deleteOfflineRegion(old);
+        } on Object {
+          // Already gone.
+        }
+      }
+      if (mounted && _saved?.id == routeId) setState(() => _saved = updated);
+    }
+
     try {
       await setOfflineTileCountLimit(200000);
-      await downloadOfflineRegion(
+      final region = await downloadOfflineRegion(
         OfflineRegionDefinition(
           bounds: LatLngBounds(
             southwest: LatLng(sw.lat, sw.lon),
@@ -291,7 +346,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
           minZoom: 8,
           maxZoom: 15,
         ),
-        metadata: {'name': 'Маршрут ${formatKm(route.lengthM)}'},
+        metadata: {'name': _saved?.title ?? 'Маршрут ${formatKm(route.lengthM)}', 'routeId': ?routeId},
         onEvent: (event) {
           if (!mounted) return;
           setState(() {
@@ -300,6 +355,8 @@ class _RiverMapPageState extends State<RiverMapPage> {
             } else if (event is Success) {
               _offlineProgress = null;
               _offlineDone = 'Карта маршрута сохранена, работает без сети';
+              finished = true;
+              remember();
             } else if (event is Error) {
               _offlineProgress = null;
               _offlineDone = 'Карта не скачалась: ${event.cause.message ?? event.cause.code}';
@@ -307,6 +364,8 @@ class _RiverMapPageState extends State<RiverMapPage> {
           });
         },
       );
+      regionId = region.id;
+      if (finished) await remember();
     } on Object catch (e) {
       setState(() {
         _offlineProgress = null;
@@ -351,10 +410,9 @@ class _RiverMapPageState extends State<RiverMapPage> {
       final here = GeoPoint(pos.latitude, pos.longitude);
       final progress = route.progressOf(here);
       final now = DateTime.now();
-      if (_tripStart == null) {
-        _tripStart = TripStart(now, progress.alongM);
-        _groupStore.saveTripStart(_tripStart);
-      }
+      _tripStart ??= TripStart(now, progress.alongM);
+      _tripStart!.addFix(progress.alongM, now);
+      _groupStore.saveTripStart(_tripStart);
       setState(() {
         _progress = progress;
         _gpsAccuracyM = pos.accuracy;
@@ -363,7 +421,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
           accuracyM: pos.accuracy,
           alongM: progress.alongM,
           remainingM: progress.remainingM,
-          avgSpeedKmh: _averageSpeed(progress, now),
+          avgSpeedKmh: _movingSpeed(progress),
           startedAt: _tripStart!.startedAt,
           positionAt: now,
         );
@@ -395,6 +453,13 @@ class _RiverMapPageState extends State<RiverMapPage> {
       startedAt: start.startedAt,
       now: now,
     );
+  }
+
+  /// Speed while actually paddling, stops (lunch, shore) left out.
+  double? _movingSpeed(RouteProgress p) {
+    final start = _tripStart;
+    if (start == null) return null;
+    return movingSpeedKmh(distanceM: p.alongM - start.alongAtStartM, movingTime: start.moving);
   }
 
   // ---------- Group trip ----------
@@ -459,19 +524,26 @@ class _RiverMapPageState extends State<RiverMapPage> {
   }
 
   Future<void> _applyGroupRoute(Map<String, dynamic> json) async {
-    final saved = SavedRoute.fromJson(json);
-    if (saved.line.length < 2) return;
-    final route = RouteLine(saved.line);
-    await _store.save(saved);
+    final fromGroup = SavedRoute.fromJson(json);
+    if (fromGroup.line.length < 2) return;
+    final group = _group;
+    final id = group == null ? null : 'group-${group.code}';
+    final previous = (await _store.all()).where((r) => r.id == id).firstOrNull;
+    final saved = await _store.save(SavedRoute(
+      waypoints: fromGroup.waypoints,
+      line: fromGroup.line,
+      speedKmh: fromGroup.speedKmh,
+      id: id,
+      name: group == null ? null : 'Группа «${group.name}»',
+      createdAt: previous?.createdAt,
+      // The old offline map may not cover a changed route; keep it anyway,
+      // it is better than none.
+      offlineRegionId: previous?.offlineRegionId,
+    ));
     if (!mounted) return;
     setState(() {
-      _waypoints
-        ..clear()
-        ..addAll(saved.waypoints);
-      _route = route;
-      _speedKmh = saved.speedKmh;
-      _offlineDone = null;
-      if (_progress != null) _progress = null;
+      _show(saved);
+      _progress = null;
     });
     await _redraw(fit: _mode == Mode.planning);
     if (_mode == Mode.navigating) {
@@ -785,6 +857,163 @@ class _RiverMapPageState extends State<RiverMapPage> {
     return '$summary\nна связи ${formatAgo(now.difference(at))}';
   }
 
+  // ---------- Saved routes ----------
+
+  Future<void> _openRoute(SavedRoute r) async {
+    if (_isFollower) {
+      setState(() => _error = 'Ты в группе, маршрут задаёт ведущий. Выйди из группы, чтобы открыть свой.');
+      return;
+    }
+    if (_mode == Mode.navigating) await _stopNavigation();
+    final opened = await _store.select(r.id!);
+    if (opened == null || opened.line.length < 2) return;
+    if (opened.id != _saved?.id) await _resetTripStart();
+    setState(() => _show(opened));
+    await _redraw(fit: true);
+    if (_isLeader) {
+      _leaderRouteDirty = true;
+      unawaited(_syncGroup());
+    }
+  }
+
+  Future<void> _renameRoute(SavedRoute r) async {
+    final controller = TextEditingController(text: r.title);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Название маршрута'),
+        content: TextField(controller: controller, autofocus: true),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return;
+    final current = await _store.load();
+    final renamed = await _store.save(r.copyWith(name: name));
+    if (current == null || current.id != r.id) {
+      if (current != null) {
+        await _store.select(current.id!);
+      } else {
+        await _store.clear();
+      }
+    }
+    if (mounted && _saved?.id == r.id) setState(() => _saved = renamed);
+  }
+
+  Future<void> _deleteRoute(SavedRoute r) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Удалить «${r.title}»?'),
+        content: Text(r.hasOfflineMap
+            ? 'Маршрут и его офлайн-карта удалятся с телефона.'
+            : 'Маршрут удалится с телефона.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Удалить')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _store.delete(r.id!);
+    final regionId = r.offlineRegionId;
+    if (regionId != null) {
+      try {
+        await deleteOfflineRegion(regionId);
+      } on Object {
+        // Already gone.
+      }
+    }
+    if (_saved?.id == r.id) {
+      await _stopNavigation();
+      await _resetTripStart();
+      setState(() {
+        _saved = null;
+        _route = null;
+        _waypoints.clear();
+      });
+      await _redraw();
+    }
+  }
+
+  Future<void> _openRoutesSheet() async {
+    var routes = await _store.all();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          Future<void> refresh() async {
+            routes = await _store.all();
+            setSheet(() {});
+          }
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                    child: Text('Мои маршруты', style: Theme.of(ctx).textTheme.titleLarge),
+                  ),
+                  if (routes.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(20, 0, 20, 20),
+                      child: Text('Пока пусто. Тапни по реке старт и финиш, и маршрут сохранится здесь.'),
+                    )
+                  else
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final r in routes)
+                            ListTile(
+                              selected: r.id == _saved?.id,
+                              leading: Icon(
+                                r.hasOfflineMap ? Icons.offline_pin : Icons.cloud_outlined,
+                                color: r.hasOfflineMap ? Colors.green.shade700 : null,
+                              ),
+                              title: Text(r.title),
+                              subtitle: Text('${formatKm(r.lengthM)} · '
+                                  '${r.hasOfflineMap ? 'карта скачана' : 'карта не скачана, нужен интернет'}'),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _openRoute(r);
+                              },
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (action) async {
+                                  if (action == 'rename') await _renameRoute(r);
+                                  if (action == 'delete') await _deleteRoute(r);
+                                  await refresh();
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(value: 'rename', child: Text('Переименовать')),
+                                  PopupMenuItem(value: 'delete', child: Text('Удалить')),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // ---------- UI ----------
 
   @override
@@ -838,7 +1067,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
     } else if (_isFollower) {
       text = 'Группа «${_group!.name}»: маршрут от ведущего';
     } else if (_waypoints.isEmpty) {
-      text = 'Тапни по реке, где начинаешь сплав, или войди в группу';
+      text = 'Тапни по реке, где начинаешь сплав, или открой сохранённый маршрут';
     } else if (_route == null) {
       text = 'Теперь тапни по реке, где финиш';
     } else {
@@ -851,6 +1080,11 @@ class _RiverMapPageState extends State<RiverMapPage> {
         child: Row(
           children: [
             Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
+            IconButton(
+              tooltip: 'Мои маршруты',
+              icon: const Icon(Icons.bookmarks_outlined),
+              onPressed: _openRoutesSheet,
+            ),
             IconButton(
               tooltip: 'Группа',
               icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
@@ -878,6 +1112,8 @@ class _RiverMapPageState extends State<RiverMapPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (_saved != null)
+              Text(_saved!.title, style: Theme.of(context).textTheme.labelLarge),
             Text(formatKm(route.lengthM),
                 style: Theme.of(context).textTheme.displaySmall),
             Text('по руслу · ${formatDuration(route.lengthM, _speedKmh)} при ${_speedKmh.toStringAsFixed(1)} км/ч'),
@@ -888,8 +1124,12 @@ class _RiverMapPageState extends State<RiverMapPage> {
               divisions: 12,
               label: '${_speedKmh.toStringAsFixed(1)} км/ч',
               onChanged: (v) => setState(() => _speedKmh = v),
-              onChangeEnd: (_) => _store.save(SavedRoute(
-                  waypoints: _waypoints, line: route.points, speedKmh: _speedKmh)),
+              onChangeEnd: (_) async {
+                final s = _currentSavedRoute();
+                if (s == null) return;
+                final stored = await _store.save(s);
+                if (mounted) setState(() => _saved = stored);
+              },
             ),
             if (_offlineProgress != null)
               LinearProgressIndicator(value: _offlineProgress! / 100),
@@ -902,8 +1142,8 @@ class _RiverMapPageState extends State<RiverMapPage> {
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    icon: const Icon(Icons.download),
-                    label: const Text('Карта офлайн'),
+                    icon: Icon(_saved?.hasOfflineMap ?? false ? Icons.offline_pin : Icons.download),
+                    label: Text(_saved?.hasOfflineMap ?? false ? 'Карта скачана' : 'Карта офлайн'),
                     onPressed: _offlineProgress == null ? _downloadOffline : null,
                   ),
                 ),
@@ -925,19 +1165,29 @@ class _RiverMapPageState extends State<RiverMapPage> {
 
   String _etaLine(RouteProgress p) {
     final now = DateTime.now();
-    final avg = _averageSpeed(p, now);
-    final speed = avg ?? _speedKmh;
+    final moving = _movingSpeed(p);
+    final speed = moving ?? _speedKmh;
     final left = timeFor(p.remainingM, speed);
-    final how = avg == null ? 'при ${speed.toStringAsFixed(1)} км/ч' : 'по средней скорости';
-    return '≈ ${formatElapsed(left)} $how · финиш в ${formatClock(now.add(left))}';
+    final how = moving == null
+        ? 'при ${_kmh(speed)} км/ч'
+        : 'на ходу ${_kmh(speed)} км/ч';
+    return '≈ ${formatElapsed(left)} без стоянок ($how) · финиш в ${formatClock(now.add(left))}';
   }
+
+  String _kmh(double v) => v.toStringAsFixed(1).replaceAll('.', ',');
 
   String _elapsedLine(RouteProgress? p) {
     final now = DateTime.now();
-    final elapsed = now.difference(_tripStart!.startedAt);
+    final start = _tripStart!;
+    final elapsed = now.difference(start.startedAt);
+    final stopped = start.stoppedAt(now);
     final avg = p == null ? null : _averageSpeed(p, now);
-    final avgText = avg == null ? '' : ' · средняя ${avg.toStringAsFixed(1).replaceAll('.', ',')} км/ч';
-    return 'в пути ${formatElapsed(elapsed)}$avgText';
+    final parts = [
+      'в пути ${formatElapsed(elapsed)}',
+      if (stopped.inMinutes >= 1) 'стоянки ${formatElapsed(stopped)}',
+      if (avg != null) 'средняя со стоянками ${_kmh(avg)} км/ч',
+    ];
+    return parts.join(' · ');
   }
 
   Widget _groupPanel() {
