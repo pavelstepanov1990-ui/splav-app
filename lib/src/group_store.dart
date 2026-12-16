@@ -23,6 +23,7 @@ class Membership {
     required this.leaderId,
     required this.routeVersion,
     this.tripDate,
+    this.tripEndDate,
     this.finished = false,
     this.memberCount,
   });
@@ -32,8 +33,11 @@ class Membership {
   final String leaderId;
   final int routeVersion;
 
-  /// The day of the trip, if the leader set one.
+  /// The first day of the trip, if the leader set one.
   final DateTime? tripDate;
+
+  /// The last day of a trip of several days; null for a one-day trip.
+  final DateTime? tripEndDate;
 
   /// The leader ended the trip.
   final bool finished;
@@ -50,6 +54,7 @@ class Membership {
     String? name,
     int? routeVersion,
     DateTime? tripDate,
+    DateTime? tripEndDate,
     bool clearDate = false,
     bool? finished,
     int? memberCount,
@@ -60,6 +65,8 @@ class Membership {
         leaderId: leaderId,
         routeVersion: routeVersion ?? this.routeVersion,
         tripDate: clearDate ? null : (tripDate ?? this.tripDate),
+        // Dates change as a pair: a new start brings its own end (or none).
+        tripEndDate: clearDate ? null : (tripDate != null ? tripEndDate : this.tripEndDate),
         finished: finished ?? this.finished,
         memberCount: memberCount ?? this.memberCount,
       );
@@ -72,6 +79,7 @@ class Membership {
         'leader_id': leaderId,
         'route_version': routeVersion,
         'trip_date': tripDate == null ? null : formatIsoDate(tripDate!),
+        'trip_end_date': tripEndDate == null ? null : formatIsoDate(tripEndDate!),
         'finished': finished,
         'members': memberCount,
       };
@@ -82,6 +90,7 @@ class Membership {
         leaderId: j['leader_id'] as String,
         routeVersion: (j['route_version'] as num?)?.toInt() ?? 1,
         tripDate: j['trip_date'] is String ? DateTime.tryParse(j['trip_date'] as String) : null,
+        tripEndDate: j['trip_end_date'] is String ? DateTime.tryParse(j['trip_end_date'] as String) : null,
         finished: j['finished'] == true || j['finished_at'] is String,
         memberCount: (j['members'] as num?)?.toInt(),
       );
@@ -94,6 +103,17 @@ String formatIsoDate(DateTime d) =>
 /// "20.01.2027" for people.
 String formatDate(DateTime d) =>
     '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
+
+/// "20.01.2027", "20–22.01.2027", "30.01–02.02.2027", "30.12.2026–02.01.2027".
+String formatTripDates(DateTime start, DateTime? end) {
+  if (end == null || !end.isAfter(start)) return formatDate(start);
+  String two(int v) => v.toString().padLeft(2, '0');
+  if (start.year != end.year) return '${formatDate(start)}–${formatDate(end)}';
+  if (start.month != end.month) {
+    return '${two(start.day)}.${two(start.month)}–${formatDate(end)}';
+  }
+  return '${two(start.day)}–${formatDate(end)}';
+}
 
 /// Groups in the order a guide wants them: upcoming by date first, then
 /// groups with no date, then finished ones.

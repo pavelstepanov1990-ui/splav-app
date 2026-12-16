@@ -778,6 +778,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       final fresh = current.copyWith(
         name: status.name,
         tripDate: status.tripDate,
+        tripEndDate: status.tripEndDate,
         clearDate: status.tripDate == null,
         finished: status.finished,
         memberCount: status.members.length,
@@ -915,7 +916,9 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   /// Creates a new group for a trip with the open route. The group gets its
   /// own copy of the route, so building other routes never changes it.
-  Future<void> _createGroup(String groupName, DateTime? tripDate) async {
+  Future<void> _createGroup(String groupName, DateTimeRange? dates) async {
+    final tripDate = dates?.start;
+    final tripEndDate = dates == null || !dates.end.isAfter(dates.start) ? null : dates.end;
     final saved = _routeForGroup;
     var me = _me ?? await _groupStore.identity();
     if (saved == null || !await _askName(me)) return;
@@ -929,6 +932,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         memberName: me.name,
         route: saved.toJson(),
         tripDate: tripDate,
+        tripEndDate: tripEndDate,
       );
       final group = Membership(
         code: code,
@@ -936,6 +940,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         leaderId: me.memberId,
         routeVersion: 1,
         tripDate: tripDate,
+        tripEndDate: tripEndDate,
         memberCount: 1,
       );
       await _groupStore.saveMembership(group);
@@ -967,6 +972,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         leaderId: joined.leaderId,
         routeVersion: joined.routeVersion,
         tripDate: joined.tripDate,
+        tripEndDate: joined.tripEndDate,
         finished: joined.finished,
       );
       await _groupStore.saveMembership(group);
@@ -1120,13 +1126,16 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   /// Leader: date, name, finished.
   Future<void> _updateGroup(Membership g,
-      {String? name, DateTime? tripDate, bool clearDate = false, bool? finished}) async {
+      {String? name, DateTimeRange? dates, bool clearDate = false, bool? finished}) async {
+    final tripDate = dates?.start;
+    final tripEndDate = dates == null || !dates.end.isAfter(dates.start) ? null : dates.end;
     final me = _me;
     if (me == null) return;
     try {
       await _groupApi.updateGroup(g.code, me.memberId, me.token,
-          name: name, tripDate: tripDate, clearDate: clearDate, finished: finished);
-      final updated = g.copyWith(name: name, tripDate: tripDate, clearDate: clearDate, finished: finished);
+          name: name, tripDate: tripDate, tripEndDate: tripEndDate, clearDate: clearDate, finished: finished);
+      final updated = g.copyWith(
+          name: name, tripDate: tripDate, tripEndDate: tripEndDate, clearDate: clearDate, finished: finished);
       await _groupStore.saveMembership(updated);
       if (_group?.code == g.code && mounted) setState(() => _group = updated);
     } on Object catch (e) {
@@ -1148,6 +1157,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         final merged = mine.copyWith(
           name: server.name,
           tripDate: server.tripDate,
+          tripEndDate: server.tripEndDate,
           clearDate: server.tripDate == null,
           finished: server.finished,
           memberCount: server.memberCount,
@@ -1163,7 +1173,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   String _groupWhen(Membership g) {
     final parts = <String>[
-      if (g.tripDate != null) formatDate(g.tripDate!) else 'без даты',
+      if (g.tripDate != null) formatTripDates(g.tripDate!, g.tripEndDate) else 'без дат',
       if (g.finished) 'завершён',
       g.leaderId == _me?.memberId ? 'ты ведущий' : 'участник',
       if (g.memberCount != null) 'людей: ${g.memberCount}',
@@ -1171,14 +1181,20 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return parts.join(' · ');
   }
 
-  Future<DateTime?> _pickDate(DateTime? initial) {
+  /// Start and end of the trip. For a one-day trip tap the same day twice.
+  Future<DateTimeRange?> _pickDates(DateTime? start, DateTime? end) {
     final now = DateTime.now();
-    return showDatePicker(
+    final today = DateTime(now.year, now.month, now.day);
+    return showDateRangePicker(
       context: context,
-      initialDate: initial ?? now,
+      initialDateRange: start == null ? null : DateTimeRange(start: start, end: end ?? start),
       firstDate: DateTime(now.year - 1),
       lastDate: DateTime(now.year + 3),
-      helpText: 'Дата сплава',
+      currentDate: today,
+      helpText: 'Даты сплава: начало и конец',
+      saveText: 'Готово',
+      fieldStartLabelText: 'Начало',
+      fieldEndLabelText: 'Конец',
     );
   }
 
@@ -1287,10 +1303,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           if (_isLeader) ...[
             OutlinedButton.icon(
               icon: const Icon(Icons.event),
-              label: const Text('Дата сплава'),
+              label: const Text('Даты сплава'),
               onPressed: () => redo(() async {
-                final d = await _pickDate(group.tripDate);
-                if (d != null) await _updateGroup(group, tripDate: d);
+                final d = await _pickDates(group.tripDate, group.tripEndDate);
+                if (d != null) await _updateGroup(group, dates: d);
               }),
             ),
             OutlinedButton.icon(
@@ -1332,8 +1348,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                   await _replaceGroupRoute(g);
                 case 'date':
                   await redo(() async {
-                    final d = await _pickDate(g.tripDate);
-                    if (d != null) await _updateGroup(g, tripDate: d);
+                    final d = await _pickDates(g.tripDate, g.tripEndDate);
+                    if (d != null) await _updateGroup(g, dates: d);
                   });
                 case 'finish':
                   await redo(() => _updateGroup(g, finished: !g.finished));
@@ -1348,7 +1364,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                   child: Text('Дать группе открытый маршрут (${formatKm(openRoute.lengthM)})'),
                 ),
               if (g.leaderId == _me?.memberId) ...[
-                const PopupMenuItem(value: 'date', child: Text('Дата сплава')),
+                const PopupMenuItem(value: 'date', child: Text('Даты сплава')),
                 PopupMenuItem(
                   value: 'finish',
                   child: Text(g.finished ? 'Возобновить сплав' : 'Завершить сплав'),
@@ -1371,7 +1387,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
             ? 'Сплав ${now.day.toString().padLeft(2, '0')}.${now.month.toString().padLeft(2, '0')}'
             : openRoute.title.replaceFirst(RegExp(r'^Группа «(.*)»$'), r'$1'));
     final codeController = TextEditingController();
-    DateTime? date;
+    DateTimeRange? date;
     return [
       if (!_groupApi.isConfigured)
         Text('Сервер для групп ещё не подключён в этой сборке.', style: TextStyle(color: Colors.red.shade700)),
@@ -1389,9 +1405,11 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           alignment: Alignment.centerLeft,
           child: TextButton.icon(
             icon: const Icon(Icons.event),
-            label: Text(date == null ? 'Дата сплава (необязательно)' : 'Дата: ${formatDate(date!)}'),
+            label: Text(date == null
+                ? 'Даты сплава (необязательно)'
+                : 'Даты: ${formatTripDates(date!.start, date!.end)}'),
             onPressed: () async {
-              final d = await _pickDate(date);
+              final d = await _pickDates(date?.start, date?.end);
               if (d != null) setDate(() => date = d);
             },
           ),

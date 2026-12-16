@@ -69,10 +69,12 @@ class GroupStatus {
     required this.members,
     required this.fetchedAt,
     this.tripDate,
+    this.tripEndDate,
     this.finished = false,
   });
 
   final DateTime? tripDate;
+  final DateTime? tripEndDate;
   final bool finished;
 
   final String code;
@@ -95,6 +97,7 @@ class GroupStatus {
         ],
         fetchedAt: fetchedAt ?? _time(j['fetched_at']) ?? DateTime.now(),
         tripDate: _time(j['trip_date']),
+        tripEndDate: _time(j['trip_end_date']),
         finished: j['finished'] == true || j['finished_at'] is String,
       );
 
@@ -106,6 +109,7 @@ class GroupStatus {
         'members': [for (final m in members) m.toJson()],
         'fetched_at': fetchedAt.toUtc().toIso8601String(),
         'trip_date': tripDate == null ? null : _isoDate(tripDate!),
+        'trip_end_date': tripEndDate == null ? null : _isoDate(tripEndDate!),
         'finished': finished,
       };
 }
@@ -119,10 +123,12 @@ class JoinedGroup {
     required this.route,
     required this.routeVersion,
     this.tripDate,
+    this.tripEndDate,
     this.finished = false,
   });
 
   final DateTime? tripDate;
+  final DateTime? tripEndDate;
   final bool finished;
 
   final String code;
@@ -202,9 +208,11 @@ class GroupApi {
     required String memberName,
     required Map<String, dynamic> route,
     DateTime? tripDate,
+    DateTime? tripEndDate,
   }) async {
     final code = await _rpc('trip_create_group', {
       if (tripDate != null) 'p_trip_date': _isoDate(tripDate),
+      if (tripDate != null && tripEndDate != null) 'p_trip_end_date': _isoDate(tripEndDate),
       'p_name': name,
       'p_member_id': memberId,
       'p_token': token,
@@ -233,6 +241,7 @@ class GroupApi {
       route: j['route'] as Map<String, dynamic>,
       routeVersion: (j['route_version'] as num).toInt(),
       tripDate: _time(j['trip_date']),
+      tripEndDate: _time(j['trip_end_date']),
       finished: j['finished_at'] is String,
     );
   }
@@ -250,6 +259,7 @@ class GroupApi {
     String token, {
     String? name,
     DateTime? tripDate,
+    DateTime? tripEndDate,
     bool clearDate = false,
     bool? finished,
   }) async {
@@ -261,6 +271,7 @@ class GroupApi {
       'p_trip_date': tripDate == null ? null : _isoDate(tripDate),
       'p_clear_date': clearDate,
       'p_finished': finished,
+      if (tripDate != null && tripEndDate != null) 'p_trip_end_date': _isoDate(tripEndDate),
     });
   }
 
@@ -348,7 +359,10 @@ class GroupApi {
     if (body.contains('not a member')) return 'Ты больше не в этой группе';
     if (body.contains('only the leader can change the route')) return 'Маршрут меняет только ведущий';
     if (body.contains('only the leader')) return 'Группу меняет только ведущий';
-    if (body.contains('trip_my_groups') || body.contains('trip_update_group') || body.contains('p_trip_date')) {
+    if (body.contains('trip_my_groups') ||
+        body.contains('trip_update_group') ||
+        body.contains('p_trip_date') ||
+        body.contains('p_trip_end_date')) {
       return 'На сервере нет функций для нескольких групп: выполни supabase/groups_v2.sql в Supabase';
     }
     final short = body.length > 160 ? '${body.substring(0, 160)}…' : body;
