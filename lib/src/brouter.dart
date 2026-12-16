@@ -25,6 +25,7 @@ class RiverRouteResult {
     required this.points,
     this.canalM = 0,
     this.upstreamM = 0,
+    this.straightM = 0,
     this.mode = WaterMode.riverOnly,
   });
 
@@ -37,6 +38,11 @@ class RiverRouteResult {
   /// Metres against the flow of a river.
   final double upstreamM;
 
+  /// Metres in a straight line from the nearest river to a point placed
+  /// away from it: across a lake, reservoir or sea, where OpenStreetMap has
+  /// no river line.
+  final double straightM;
+
   /// The water the route was built on. [WaterMode.withCanals] when canals
   /// were allowed by the user or needed to connect the points.
   final WaterMode mode;
@@ -47,9 +53,15 @@ class RiverRouteResult {
       if (canalM >= 200) '${formatKm(canalM)} по каналу',
       if (upstreamM >= 200) '${formatKm(upstreamM)} против течения',
     ];
-    if (parts.isEmpty) return null;
-    return 'Проверь маршрут: ${parts.join(' и ')}. '
-        'Если там не пройти, нажми «Поправить» и поставь точку на нужной реке.';
+    final lines = <String>[
+      if (parts.isNotEmpty)
+        'Проверь маршрут: ${parts.join(' и ')}. '
+            'Если там не пройти, нажми «Поправить» и поставь точку на нужной реке.',
+      if (straightM >= 200)
+        '${formatKm(straightM)} по прямой от реки до точки (через озеро или водохранилище). '
+            'Если там суша, передвинь точку на воду.',
+    ];
+    return lines.isEmpty ? null : lines.join('\n');
   }
 }
 
@@ -61,12 +73,16 @@ class RiverRouteResult {
 /// main river: going against the flow costs 4x, canals are forbidden
 /// ([WaterMode.riverOnly]) or cost 40x ([WaterMode.withCanals]).
 /// Streams, ditches and drains are not in BRouter's data at all.
+/// Lakes are areas, not lines, so a point on a lake away from any river line
+/// is joined to the nearest river by a straight line (`add_beeline`): the
+/// route crosses the lake to the shore instead of stopping where the river
+/// enters it.
 /// Costs of 10000 and more mean "never use" in BRouter.
 String brouterProfile(WaterMode mode) {
   final canalCost = mode == WaterMode.riverOnly ? 100000 : 40;
   return '''
 ---context:global
-assign add_beeline = false
+assign add_beeline = true
 assign downhillcost 0
 assign downhillcutoff 1.5
 assign uphillcost 0
@@ -113,6 +129,19 @@ class BRouterClient {
   /// tries rivers only and falls back to canals when the points cannot be
   /// joined otherwise.
   Future<RiverRouteResult> route(List<GeoPoint> waypoints, {bool allowCanals = false}) async {
+    final result = await _route(waypoints, allowCanals: allowCanals);
+    if (result.straightM > maxStraightM) {
+      throw BRouterException('Точка в ${formatKm(result.straightM)} от ближайшей реки. '
+          'Поставь её на реку, озеро или водохранилище.');
+    }
+    return result;
+  }
+
+  /// Longest straight line across a lake we accept (Нарочь is ~12 km wide);
+  /// a longer one means the point is on land far from any river.
+  static const maxStraightM = 15000.0;
+
+  Future<RiverRouteResult> _route(List<GeoPoint> waypoints, {required bool allowCanals}) async {
     if (waypoints.length < 2) {
       throw ArgumentError('Нужно минимум две точки: старт и финиш');
     }
@@ -199,6 +228,7 @@ class BRouterClient {
     final points = parseGeoJson(body);
     var canalM = 0.0;
     var upstreamM = 0.0;
+    var straightM = 0.0;
     final json = jsonDecode(body) as Map<String, dynamic>;
     final props = ((json['features'] as List).first as Map<String, dynamic>)['properties'];
     final messages = props is Map<String, dynamic> ? props['messages'] : null;
@@ -211,7 +241,9 @@ class BRouterClient {
           final r = row as List;
           final metres = double.tryParse('${r[distI]}') ?? 0;
           final tags = '${r[tagsI]}';
-          if (tags.contains('waterway=canal')) {
+          if (tags.contains('direct_segment')) {
+            straightM += metres;
+          } else if (tags.contains('waterway=canal')) {
             canalM += metres;
           } else if (tags.contains('reversedirection=yes')) {
             upstreamM += metres;
@@ -219,7 +251,7 @@ class BRouterClient {
         }
       }
     }
-    return RiverRouteResult(points: points, canalM: canalM, upstreamM: upstreamM, mode: mode);
+    return RiverRouteResult(points: points, canalM: canalM, upstreamM: upstreamM, straightM: straightM, mode: mode);
   }
 
   static bool _isRoutingError(String body) =>
@@ -227,7 +259,8 @@ class BRouterClient {
       body.contains('no track found') ||
       body.contains('from-position') ||
       body.contains('to-position') ||
-      body.contains('via-position');
+      body.contains('via-position') ||
+      body.contains('island');
 
   /// Parses BRouter's GeoJSON answer into route points.
   static List<GeoPoint> parseGeoJson(String body) {
@@ -242,6 +275,10 @@ class BRouterClient {
   }
 
   static String _explain(String body) {
+    if (body.contains('island')) {
+      return 'Не получилось соединить точки по воде: на карте река прерывается '
+          '(например, нет линии через озеро или плотину). Поставь финиш ближе или раздели маршрут на два.';
+    }
     if (body.contains('not mapped') || body.contains('no track found')) {
       return 'Не нашёл реку рядом с точкой. Поставь точку прямо на воду.';
     }
