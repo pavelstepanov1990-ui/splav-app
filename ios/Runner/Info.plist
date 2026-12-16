@@ -2,6 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Чтобы снять фото или видео для чата группы.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Чтобы записать звук в видео для чата группы.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Чтобы отправить фото или видео из галереи в чат группы.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Чтобы считать км до финиша и показывать тебя группе, когда экран погашен.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Чтобы показывать, где ты на реке и сколько км осталось до финиша.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
