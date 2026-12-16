@@ -8,13 +8,23 @@ import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'src/account_page.dart';
+import 'src/auth_service.dart';
+import 'src/avatar.dart';
 import 'src/brouter.dart';
+import 'src/chat_page.dart';
 import 'src/geo.dart';
+import 'src/group_chat.dart';
 import 'src/group_api.dart';
 import 'src/group_store.dart';
 import 'src/power_settings.dart';
+import 'src/profile.dart';
 import 'src/route_store.dart';
+import 'src/route_sync.dart';
+import 'src/social_sign_in.dart';
 import 'src/trip_stats.dart';
+import 'src/weather.dart';
+import 'src/weather_view.dart';
 
 /// Free OpenStreetMap vector style, no API key, allowed to be stored offline.
 const String kMapStyle = 'https://tiles.openfreemap.org/styles/liberty';
@@ -95,8 +105,29 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   final _groupStore = GroupStore();
   TripStart? _tripStart;
 
+  // Account (optional) and cloud backup of routes.
+  final _auth = AuthService();
+  late final _social = SocialSignIn(_auth.api);
+  final _routeSync = RouteSync();
+  Timer? _routeSyncTimer;
+  bool _routeSyncing = false;
+  DateTime? _lastRouteSync;
+
+  // Photos and "about me" of the open group's members.
+  final _profileCache = MemberProfileCache();
+  Map<String, MemberProfile> _profiles = {};
+  String? _profilesCode;
+  DateTime? _profilesAt;
+  int _profilesCount = 0;
+
   // Group trip.
-  final _groupApi = GroupApi();
+  late final _groupApi = GroupApi(accessToken: _auth.accessToken);
+  late final _chat = GroupChat(_groupApi)..addListener(_chatChanged);
+
+  void _chatChanged() {
+    if (mounted) setState(() {}); // Unread count on the group panel.
+  }
+  final _weather = WeatherService();
   Identity? _me;
   Membership? _group;
   GroupStatus? _groupStatus;
@@ -136,6 +167,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       // Opening the app always brings the group up to date.
       setState(() {});
       _syncGroup();
+      _syncRoutes();
     }
   }
 
@@ -143,6 +175,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
+    _chat.dispose();
+    _routeSyncTimer?.cancel();
     _gps?.cancel();
     WakelockPlus.disable();
     super.dispose();
@@ -150,6 +184,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<void> _restore() async {
     _power = await PowerSettings.load();
+    await _auth.restore();
     final me = await _groupStore.identity();
     final group = await _groupStore.membership();
     final status = group == null ? null : await _groupStore.lastStatus();
@@ -165,8 +200,67 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _tripStart = tripStart;
       if (saved != null && saved.line.length >= 2) _show(saved);
     });
+    await _chat.open(_group?.code, _me);
     await _redraw(fit: true);
+    unawaited(_syncRoutes());
     await _syncGroup();
+  }
+
+  // ---------- Account ----------
+
+  /// Backs up routes to the account. Returns an error text, or null.
+  Future<String?> _syncRoutes() async {
+    if (!_auth.signedIn || _routeSyncing) return null;
+    _routeSyncing = true;
+    try {
+      final token = await _auth.accessToken();
+      if (token == null) return null;
+      final changed = await _routeSync.sync(token);
+      _lastRouteSync = DateTime.now();
+      if (changed && mounted) {
+        // Another phone may have renamed or changed the open route.
+        final open = await _store.load();
+        if (mounted && open != null && open.id == _saved?.id && _mode == Mode.planning && !_isFollower) {
+          setState(() => _show(open));
+          await _redraw();
+        }
+      }
+      return null;
+    } on Object {
+      return 'Нет связи с сервером. Маршруты сохранены на телефоне и уйдут в облако, когда будет интернет.';
+    } finally {
+      _routeSyncing = false;
+    }
+  }
+
+  /// Syncs a little later, so several quick changes go in one go.
+  void _routesChanged() {
+    if (!_auth.signedIn) return;
+    _routeSyncTimer?.cancel();
+    _routeSyncTimer = Timer(const Duration(seconds: 5), _syncRoutes);
+  }
+
+  Future<void> _openAccount() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => AccountPage(
+        auth: _auth,
+        social: _social,
+        onSignedIn: () async {
+          // The account name is the name others see in groups.
+          final name = _auth.session?.name;
+          if (name != null && name.trim().isNotEmpty) {
+            await _groupStore.saveName(name.trim());
+            _me = await _groupStore.identity();
+          }
+          await _syncRoutes();
+          unawaited(_refreshProfiles(force: true));
+        },
+        syncNow: _syncRoutes,
+        lastSync: () => _lastRouteSync,
+        onSignedOut: () async => _lastRouteSync = null,
+      ),
+    ));
+    if (mounted) setState(() {});
   }
 
   /// Puts [saved] on the screen. Call inside setState.
@@ -220,12 +314,16 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<void> _onMapClick(Point<double> _, LatLng at) async {
     if (_mode != Mode.planning || _busy) return;
-    if (_isFollower) {
-      setState(() => _error = 'Маршрут задаёт ведущий группы. Свой можно строить, выйдя из группы.');
-      return;
-    }
     final p = GeoPoint(at.latitude, at.longitude);
     final route = _route;
+    final correcting = _editing && route != null && _isLeader;
+    if (_group != null && !correcting) {
+      setState(() => _error = _isLeader
+          ? 'Открыта группа «${_group!.name}». Поправить её маршрут: «Править». '
+              'Новый маршрут: значок группы → «Закрыть группу».'
+          : 'Маршрут задаёт ведущий группы. Свой маршрут: значок группы → «Закрыть группу».');
+      return;
+    }
     if (_editing && route != null) {
       // Correction: the route must pass this point. Put it between the
       // waypoints it lies between along the current route.
@@ -338,6 +436,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         offlineRegionId: keep ? previous.offlineRegionId : null,
         allowCanals: _allowCanals,
       ));
+      _routesChanged();
       setState(() {
         _route = route;
         _saved = saved;
@@ -349,7 +448,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       });
       await _resetTripStart();
       await _redraw(fit: true);
-      if (_isLeader) {
+      if (_isLeader && saved.id == _group!.routeId) {
         _leaderRouteDirty = true;
         unawaited(_syncGroup());
       }
@@ -368,10 +467,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   }
 
   Future<void> _reset() async {
-    if (_isFollower) {
-      setState(() => _error = 'Маршрут задаёт ведущий группы. Свой можно строить, выйдя из группы.');
-      return;
-    }
+    // Clearing the map closes the open group; the group stays in the list.
+    await _closeGroup();
     await _stopNavigation();
     await _store.clear();
     await _resetTripStart();
@@ -682,7 +779,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     try {
       if (_leaderRouteDirty && _isLeader) {
         final saved = _currentSavedRoute();
-        if (saved != null) {
+        // Only the group's own route goes to the group.
+        if (saved != null && saved.id == group.routeId) {
           final v = await _groupApi.updateRoute(group.code, me.memberId, me.token, saved.toJson());
           _group = group.withRouteVersion(v);
           await _groupStore.saveMembership(_group!);
@@ -690,15 +788,27 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         _leaderRouteDirty = false;
       }
       final report = _pendingReport;
-      if (report != null) {
+      if (report != null && !group.finished) {
         await _groupApi.report(group.code, me.memberId, me.token, report);
         if (identical(_pendingReport, report)) _pendingReport = null;
         await _groupStore.savePendingReport(null);
       }
       final status = await _groupApi.status(group.code, me.memberId, me.token);
+      if (_group?.code != group.code) return; // Switched meanwhile.
       await _groupStore.saveStatus(status);
-      if (!_isLeader && status.routeVersion > (_group?.routeVersion ?? 0)) {
-        await _takeGroupRoute(group.code, me);
+      final current = _group!;
+      final fresh = current.copyWith(
+        name: status.name,
+        tripDate: status.tripDate,
+        tripEndDate: status.tripEndDate,
+        clearDate: status.tripDate == null,
+        finished: status.finished,
+        memberCount: status.members.length,
+      );
+      await _groupStore.saveMembership(fresh);
+      _group = fresh;
+      if (!_isLeader && status.routeVersion > fresh.routeVersion) {
+        await _takeGroupRoute(fresh, me);
       }
       if (!mounted) return;
       setState(() {
@@ -706,6 +816,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         _groupNote = null;
       });
       await _drawMembers();
+      if (_chat.code == group.code) unawaited(_chat.sync());
+      unawaited(_refreshProfiles());
     } on GroupException catch (e) {
       if (mounted) setState(() => _groupNote = e.message);
     } on Object {
@@ -718,46 +830,88 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     }
   }
 
-  /// Loads the leader's (new) route onto this phone.
-  Future<void> _takeGroupRoute(String code, Identity me) async {
-    final (json, version) = await _groupApi.fetchRoute(code, me.memberId, me.token);
-    await _applyGroupRoute(json);
-    _group = _group?.withRouteVersion(version);
-    if (_group != null) await _groupStore.saveMembership(_group!);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Ведущий обновил маршрут группы')),
-      );
+  /// Gets members' photos and "about me" now and then (they rarely change).
+  Future<void> _refreshProfiles({bool force = false}) async {
+    final group = _group;
+    final me = _me;
+    if (group == null || me == null) return;
+    if (_profilesCode != group.code) {
+      _profilesCode = group.code;
+      _profilesAt = null;
+      final cached = await _profileCache.load(group.code);
+      if (mounted && _group?.code == group.code) setState(() => _profiles = cached);
+    }
+    final count = _groupStatus?.members.length ?? 0;
+    final at = _profilesAt;
+    if (!force &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(minutes: 10) &&
+        count == _profilesCount) {
+      return;
+    }
+    // Someone joined, or 10 minutes passed.
+    _profilesAt = DateTime.now();
+    _profilesCount = count;
+    try {
+      final list = await _groupApi.memberProfiles(group.code, me.memberId, me.token);
+      await _profileCache.save(group.code, list);
+      if (!mounted || _group?.code != group.code) return;
+      setState(() => _profiles = {for (final p in list) p.memberId: p});
+    } on Object {
+      // No network, or profiles.sql not applied yet: names still work.
     }
   }
 
-  Future<void> _applyGroupRoute(Map<String, dynamic> json) async {
-    final fromGroup = SavedRoute.fromJson(json);
-    if (fromGroup.line.length < 2) return;
-    final group = _group;
-    final id = group == null ? null : 'group-${group.code}';
-    final previous = (await _store.all()).where((r) => r.id == id).firstOrNull;
-    final saved = await _store.save(SavedRoute(
-      waypoints: fromGroup.waypoints,
-      line: fromGroup.line,
-      speedKmh: fromGroup.speedKmh,
-      id: id,
-      name: group == null ? null : 'Группа «${group.name}»',
-      createdAt: previous?.createdAt,
-      // The old offline map may not cover a changed route; keep it anyway,
-      // it is better than none.
-      offlineRegionId: previous?.offlineRegionId,
-    ));
-    if (!mounted) return;
+  String? _avatarUrlOf(String memberId) {
+    final path = _profiles[memberId]?.avatarPath;
+    return path == null ? null : avatarUrl(path);
+  }
+
+  Widget _memberAvatar(MemberStatus m, {double radius = 16}) =>
+      UserAvatar(url: _avatarUrlOf(m.memberId), name: m.name, color: _memberColor(m), radius: radius);
+
+  void _showMember(String memberId, String name) {
+    final m = _groupStatus?.members.where((x) => x.memberId == memberId).firstOrNull;
+    final p = _profiles[memberId];
+    showMemberProfile(
+      context,
+      name: p?.name ?? m?.name ?? name,
+      profile: p,
+      avatarUrl: _avatarUrlOf(memberId),
+      color: m == null ? null : _memberColor(m),
+      note: memberId == _me?.memberId
+          ? 'Это ты. Фото и «о себе» меняются в Аккаунте.'
+          : memberId == _groupStatus?.leaderId
+              ? 'Ведущий'
+              : null,
+    );
+  }
+
+  /// Loads the leader's (new) route onto this phone.
+  Future<void> _takeGroupRoute(Membership g, Identity me) async {
+    final (json, version) = await _groupApi.fetchRoute(g.code, me.memberId, me.token);
+    final updated = g.withRouteVersion(version);
+    await _groupStore.saveMembership(updated);
+    final saved = await _saveGroupRoute(updated, json);
+    if (saved == null || !mounted || _group?.code != g.code) return;
     setState(() {
-      _show(saved);
-      _progress = null;
+      _group = updated;
+      if (_saved?.id == saved.id || _saved == null) {
+        _show(saved);
+        _progress = null;
+      }
     });
+    await _store.select(saved.id!);
     await _redraw(fit: _mode == Mode.planning);
     if (_mode == Mode.navigating) {
       // Re-attach the GPS stream to the new route.
       await _stopNavigation();
       await _startNavigation();
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Ведущий обновил маршрут группы')),
+      );
     }
   }
 
@@ -801,6 +955,12 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<bool> _askName(Identity me) async {
     if (me.name.trim().isNotEmpty) return true;
+    final accountName = _auth.session?.name?.trim();
+    if (accountName != null && accountName.isNotEmpty) {
+      await _groupStore.saveName(accountName);
+      _me = await _groupStore.identity();
+      return true;
+    }
     final controller = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -827,8 +987,20 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return true;
   }
 
-  Future<void> _createGroup(String groupName) async {
-    final saved = _currentSavedRoute();
+  void _showError(String message) {
+    if (!mounted) return;
+    setState(() => _error = message);
+  }
+
+  /// The open route, if it can be given to a group.
+  SavedRoute? get _routeForGroup => _route == null ? null : _currentSavedRoute();
+
+  /// Creates a new group for a trip with the open route. The group gets its
+  /// own copy of the route, so building other routes never changes it.
+  Future<void> _createGroup(String groupName, DateTimeRange? dates) async {
+    final tripDate = dates?.start;
+    final tripEndDate = dates == null || !dates.end.isAfter(dates.start) ? null : dates.end;
+    final saved = _routeForGroup;
     var me = _me ?? await _groupStore.identity();
     if (saved == null || !await _askName(me)) return;
     me = _me!;
@@ -840,15 +1012,21 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         token: me.token,
         memberName: me.name,
         route: saved.toJson(),
+        tripDate: tripDate,
+        tripEndDate: tripEndDate,
       );
-      final group = Membership(code: code, name: groupName, leaderId: me.memberId, routeVersion: 1);
+      final group = Membership(
+        code: code,
+        name: groupName,
+        leaderId: me.memberId,
+        routeVersion: 1,
+        tripDate: tripDate,
+        tripEndDate: tripEndDate,
+        memberCount: 1,
+      );
       await _groupStore.saveMembership(group);
-      setState(() {
-        _group = group;
-        _groupStatus = null;
-        _groupNote = null;
-      });
-      await _syncGroup();
+      await _saveGroupRoute(group, saved.toJson(), offlineRegionId: saved.offlineRegionId);
+      await _activateGroup(group);
       if (mounted) _openGroupSheet();
     } on Object catch (e) {
       _showError(e is GroupException ? e.message : 'Нет связи с сервером. Группа создаётся, когда есть интернет.');
@@ -863,7 +1041,6 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     me = _me!;
     setState(() => _busy = true);
     try {
-      if (_mode == Mode.navigating) await _stopNavigation();
       final joined = await _groupApi.joinGroup(
         code: code,
         memberId: me.memberId,
@@ -875,16 +1052,13 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         name: joined.name,
         leaderId: joined.leaderId,
         routeVersion: joined.routeVersion,
+        tripDate: joined.tripDate,
+        tripEndDate: joined.tripEndDate,
+        finished: joined.finished,
       );
       await _groupStore.saveMembership(group);
-      await _resetTripStart();
-      setState(() {
-        _group = group;
-        _groupStatus = null;
-        _groupNote = null;
-      });
-      await _applyGroupRoute(joined.route);
-      await _syncGroup();
+      await _saveGroupRoute(group, joined.route);
+      await _activateGroup(group);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('Ты в группе «${joined.name}». Скачай карту офлайн, пока есть интернет.'),
@@ -897,165 +1071,486 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _leaveGroup() async {
-    final group = _group;
-    final me = _me;
-    if (group == null || me == null) return;
-    try {
-      await _groupApi.leave(group.code, me.memberId, me.token);
-    } on Object {
-      // Offline: leave on this phone anyway.
+  /// Stores the group's route in "Мои маршруты" under the group's own id.
+  Future<SavedRoute?> _saveGroupRoute(Membership g, Map<String, dynamic> json, {int? offlineRegionId}) async {
+    final fromGroup = SavedRoute.fromJson(json);
+    if (fromGroup.line.length < 2) return null;
+    final previous = (await _store.all()).where((r) => r.id == g.routeId).firstOrNull;
+    final current = await _store.load();
+    final saved = await _store.save(SavedRoute(
+      waypoints: fromGroup.waypoints,
+      line: fromGroup.line,
+      speedKmh: fromGroup.speedKmh,
+      id: g.routeId,
+      name: 'Группа «${g.name}»',
+      createdAt: previous?.createdAt,
+      // The old offline map may not cover a changed route; keep it anyway,
+      // it is better than none.
+      offlineRegionId: offlineRegionId ?? previous?.offlineRegionId,
+    ));
+    // save() opens the route; keep the one that was open.
+    if (current != null && current.id != saved.id) await _store.select(current.id!);
+    _routesChanged();
+    return saved;
+  }
+
+  /// Opens a group: its route goes on the map and its people are shown.
+  Future<void> _activateGroup(Membership g) async {
+    final me = _me ?? await _groupStore.identity();
+    _me = me;
+    var route = (await _store.all()).where((r) => r.id == g.routeId).firstOrNull;
+    if (route == null) {
+      // A group from the first version, or this phone lost the route.
+      try {
+        final (json, version) = await _groupApi.fetchRoute(g.code, me.memberId, me.token);
+        g = g.withRouteVersion(version);
+        await _groupStore.saveMembership(g);
+        route = await _saveGroupRoute(g, json);
+      } on Object catch (e) {
+        _showError(e is GroupException
+            ? e.message
+            : 'Маршрут этой группы ещё не скачан, а сети нет. Открой группу, когда будет интернет.');
+        return;
+      }
+      if (route == null) return;
     }
-    await _groupStore.leaveGroup();
+    if (_mode == Mode.navigating) await _stopNavigation();
+    await _groupStore.setActive(g.code);
+    final opened = await _store.select(route.id!);
+    if (opened == null) return;
+    if (opened.id != _saved?.id) await _resetTripStart();
+    if (!mounted) return;
+    setState(() {
+      _group = g;
+      _groupStatus = null;
+      _groupNote = null;
+      _pendingReport = null;
+      _editing = false;
+      _show(opened);
+    });
+    await _chat.open(g.code, _me);
+    await _redraw(fit: true);
+    await _syncGroup();
+  }
+
+  /// Closes the open group. It stays in "Мои группы".
+  Future<void> _closeGroup() async {
+    if (_group == null) return;
+    await _groupStore.setActive(null);
+    if (!mounted) return;
     setState(() {
       _group = null;
       _groupStatus = null;
       _groupNote = null;
       _pendingReport = null;
     });
+    await _chat.open(null, _me);
     await _drawMembers();
   }
 
-  void _showError(String message) {
-    if (!mounted) return;
-    setState(() => _error = message);
+  /// Leaves a group for good: on the server and on this phone.
+  Future<void> _leaveGroup(Membership g) async {
+    final me = _me;
+    if (me == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Выйти из группы «${g.name}»?'),
+        content: Text(g.leaderId == me.memberId
+            ? 'Ты ведущий. Участники останутся в группе, но управлять ей будет некому.'
+            : 'Чтобы вернуться, понадобится код группы.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Выйти')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await _groupApi.leave(g.code, me.memberId, me.token);
+    } on Object {
+      // Offline: leave on this phone anyway.
+    }
+    await _groupStore.leaveGroup(g.code);
+    if (_chat.code == g.code) await _chat.open(null, _me);
+    await GroupChat.forget(g.code);
+    if (_group?.code == g.code && mounted) {
+      setState(() {
+        _group = null;
+        _groupStatus = null;
+        _groupNote = null;
+        _pendingReport = null;
+      });
+      await _drawMembers();
+    }
   }
 
-  void _openGroupSheet() {
-    showModalBottomSheet<void>(
+  /// Leader: gives the group the route open on the map now.
+  Future<void> _replaceGroupRoute(Membership g) async {
+    final me = _me;
+    final saved = _routeForGroup;
+    if (me == null || saved == null) return;
+    setState(() => _busy = true);
+    try {
+      final v = await _groupApi.updateRoute(g.code, me.memberId, me.token, saved.toJson());
+      final updated = g.withRouteVersion(v);
+      await _groupStore.saveMembership(updated);
+      await _saveGroupRoute(updated, saved.toJson(), offlineRegionId: saved.offlineRegionId);
+      await _activateGroup(updated);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Маршрут группы «${g.name}» заменён, участникам он придёт сам')),
+        );
+      }
+    } on Object catch (e) {
+      _showError(e is GroupException ? e.message : 'Нет связи с сервером. Маршрут группы меняется, когда есть интернет.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Leader: date, name, finished.
+  Future<void> _updateGroup(Membership g,
+      {String? name, DateTimeRange? dates, bool clearDate = false, bool? finished}) async {
+    final tripDate = dates?.start;
+    final tripEndDate = dates == null || !dates.end.isAfter(dates.start) ? null : dates.end;
+    final me = _me;
+    if (me == null) return;
+    try {
+      await _groupApi.updateGroup(g.code, me.memberId, me.token,
+          name: name, tripDate: tripDate, tripEndDate: tripEndDate, clearDate: clearDate, finished: finished);
+      final updated = g.copyWith(
+          name: name, tripDate: tripDate, tripEndDate: tripEndDate, clearDate: clearDate, finished: finished);
+      await _groupStore.saveMembership(updated);
+      if (_group?.code == g.code && mounted) setState(() => _group = updated);
+    } on Object catch (e) {
+      _showError(e is GroupException ? e.message : 'Нет связи с сервером. Попробуй, когда будет интернет.');
+    }
+  }
+
+  /// Brings dates, names and member counts of all groups from the server.
+  Future<List<Membership>> _refreshGroups() async {
+    final local = await _groupStore.groups();
+    final me = _me;
+    if (me == null || !_groupApi.isConfigured) return sortGroups(local);
+    try {
+      final rows = await _groupApi.myGroups(me.memberId, me.token);
+      for (final row in rows) {
+        final server = Membership.fromJson(row);
+        final mine = local.where((g) => g.code == server.code).firstOrNull;
+        if (mine == null) continue; // Left on this phone: stays left.
+        final merged = mine.copyWith(
+          name: server.name,
+          tripDate: server.tripDate,
+          tripEndDate: server.tripEndDate,
+          clearDate: server.tripDate == null,
+          finished: server.finished,
+          memberCount: server.memberCount,
+        );
+        await _groupStore.saveMembership(merged);
+        if (_group?.code == merged.code) _group = merged;
+      }
+      return sortGroups(await _groupStore.groups());
+    } on Object {
+      return sortGroups(local);
+    }
+  }
+
+  String _groupWhen(Membership g) {
+    final parts = <String>[
+      if (g.tripDate != null) formatTripDates(g.tripDate!, g.tripEndDate) else 'без дат',
+      if (g.finished) 'завершён',
+      g.leaderId == _me?.memberId ? 'ты ведущий' : 'участник',
+      if (g.memberCount != null) 'людей: ${g.memberCount}',
+    ];
+    return parts.join(' · ');
+  }
+
+  /// Start and end of the trip. For a one-day trip tap the same day twice.
+  Future<DateTimeRange?> _pickDates(DateTime? start, DateTime? end) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    return showDateRangePicker(
+      context: context,
+      initialDateRange: start == null ? null : DateTimeRange(start: start, end: end ?? start),
+      firstDate: DateTime(now.year - 1),
+      lastDate: DateTime(now.year + 3),
+      currentDate: today,
+      helpText: 'Даты сплава: начало и конец',
+      saveText: 'Готово',
+      fieldStartLabelText: 'Начало',
+      fieldEndLabelText: 'Конец',
+    );
+  }
+
+  Future<void> _openGroupSheet() async {
+    var groups = sortGroups(await _groupStore.groups());
+    if (!mounted) return;
+    var refreshing = true;
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-        child: SafeArea(child: _group == null ? _groupStartSheet(ctx) : _groupInfoSheet(ctx)),
-      ),
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setSheet) {
+        if (refreshing) {
+          refreshing = false;
+          _refreshGroups().then((g) {
+            groups = g;
+            if (ctx.mounted) setSheet(() {});
+          });
+        }
+        Future<void> redo(Future<void> Function() action) async {
+          await action();
+          groups = sortGroups(await _groupStore.groups());
+          if (ctx.mounted) setSheet(() {});
+        }
+
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+          child: SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.85),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_group != null) ..._openGroupSection(ctx, redo),
+                    ..._groupListSection(ctx, groups, redo),
+                    ..._newGroupSection(ctx),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
     );
   }
 
-  Widget _groupStartSheet(BuildContext ctx) {
-    final now = DateTime.now();
-    final nameController = TextEditingController(
-        text: 'Сплав ${now.day.toString().padLeft(2, '0')}.${now.month.toString().padLeft(2, '0')}');
-    final codeController = TextEditingController();
-    final hasRoute = _route != null;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('Групповой сплав', style: Theme.of(ctx).textTheme.titleLarge),
-          const SizedBox(height: 4),
-          const Text('Все в группе видят маршрут, где кто был в последний раз '
-              'на связи, сколько осталось и когда кто будет на финише.'),
-          if (!_groupApi.isConfigured) ...[
-            const SizedBox(height: 12),
-            Text('Сервер для групп ещё не подключён в этой сборке.',
-                style: TextStyle(color: Colors.red.shade700)),
-          ],
-          const SizedBox(height: 16),
-          Text('Я ведущий', style: Theme.of(ctx).textTheme.titleMedium),
-          TextField(
-            controller: nameController,
-            decoration: const InputDecoration(labelText: 'Название группы'),
-          ),
-          const SizedBox(height: 8),
-          FilledButton.icon(
-            icon: const Icon(Icons.group_add),
-            label: Text(hasRoute ? 'Создать группу с моим маршрутом' : 'Сначала построй маршрут'),
-            onPressed: hasRoute
-                ? () {
-                    Navigator.pop(ctx);
-                    _createGroup(nameController.text.trim().isEmpty
-                        ? 'Сплав'
-                        : nameController.text.trim());
-                  }
-                : null,
-          ),
-          const SizedBox(height: 20),
-          Text('Я участник', style: Theme.of(ctx).textTheme.titleMedium),
-          TextField(
-            controller: codeController,
-            textCapitalization: TextCapitalization.characters,
-            decoration: const InputDecoration(labelText: 'Код группы от ведущего'),
-          ),
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            icon: const Icon(Icons.login),
-            label: const Text('Войти в группу'),
-            onPressed: () {
-              final code = codeController.text.trim().toUpperCase();
-              if (code.isEmpty) return;
-              Navigator.pop(ctx);
-              _joinGroup(code);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _groupInfoSheet(BuildContext ctx) {
+  List<Widget> _openGroupSection(BuildContext ctx, Future<void> Function(Future<void> Function()) redo) {
     final group = _group!;
     final status = _groupStatus;
     final now = DateTime.now();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    final t = Theme.of(ctx).textTheme;
+    return [
+      Text(group.name, style: t.titleLarge),
+      Text(_groupWhen(group)),
+      ..._weatherSection(group),
+      const SizedBox(height: 8),
+      Row(
         children: [
-          Text(group.name, style: Theme.of(ctx).textTheme.titleLarge),
-          Text(_isLeader ? 'Ты ведущий' : 'Ты участник'),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Text('Код: ', style: Theme.of(ctx).textTheme.titleMedium),
-              SelectableText(group.code,
-                  style: Theme.of(ctx).textTheme.headlineMedium?.copyWith(letterSpacing: 4)),
-              const Spacer(),
-              IconButton(
-                tooltip: 'Скопировать код',
-                icon: const Icon(Icons.copy),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: group.code));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Код скопирован, отправь его группе')),
-                  );
-                },
-              ),
-            ],
-          ),
-          const Text('Участники вводят этот код: «Группа» → «Войти в группу».'),
-          const SizedBox(height: 12),
-          if (status != null)
-            Text('Обновлено ${formatAgo(now.difference(status.fetchedAt))}',
-                style: Theme.of(ctx).textTheme.bodySmall),
-          if (status != null)
-            for (final m in status.members)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(radius: 8, backgroundColor: _memberColor(m)),
-                title: Text(m.memberId == _me?.memberId
-                    ? '${m.name} (ты)'
-                    : m.memberId == status.leaderId
-                        ? '${m.name} (ведущий)'
-                        : m.name),
-                subtitle: Text(_memberLine(m, now)),
-              ),
-          const SizedBox(height: 12),
-          OutlinedButton.icon(
-            icon: const Icon(Icons.logout),
-            label: const Text('Выйти из группы'),
+          Text('Код: ', style: t.titleMedium),
+          SelectableText(group.code, style: t.headlineMedium?.copyWith(letterSpacing: 4)),
+          const Spacer(),
+          IconButton(
+            tooltip: 'Скопировать код',
+            icon: const Icon(Icons.copy),
             onPressed: () {
-              Navigator.pop(ctx);
-              _leaveGroup();
+              Clipboard.setData(ClipboardData(text: group.code));
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Код скопирован, отправь его группе')),
+              );
             },
           ),
         ],
       ),
-    );
+      const Text('Участники вводят этот код: «Группа» → «Войти по коду».'),
+      if (status != null) ...[
+        const SizedBox(height: 8),
+        Text('Обновлено ${formatAgo(now.difference(status.fetchedAt))}', style: t.bodySmall),
+        for (final m in status.members)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: _memberAvatar(m),
+            onTap: () => _showMember(m.memberId, m.name),
+            title: Text(m.memberId == _me?.memberId
+                ? '${m.name} (ты)'
+                : m.memberId == status.leaderId
+                    ? '${m.name} (ведущий)'
+                    : m.name),
+            subtitle: Text(_memberLine(m, now)),
+          ),
+      ],
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          OutlinedButton.icon(
+            icon: const Icon(Icons.close),
+            label: const Text('Закрыть группу'),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _closeGroup();
+            },
+          ),
+          if (_isLeader) ...[
+            OutlinedButton.icon(
+              icon: const Icon(Icons.event),
+              label: const Text('Даты сплава'),
+              onPressed: () => redo(() async {
+                final d = await _pickDates(group.tripDate, group.tripEndDate);
+                if (d != null) await _updateGroup(group, dates: d);
+              }),
+            ),
+            OutlinedButton.icon(
+              icon: Icon(group.finished ? Icons.replay : Icons.flag),
+              label: Text(group.finished ? 'Возобновить сплав' : 'Завершить сплав'),
+              onPressed: () => redo(() => _updateGroup(group, finished: !group.finished)),
+            ),
+          ],
+        ],
+      ),
+      const Divider(height: 32),
+    ];
+  }
+
+  /// Forecast at the start of the group's route for its dates.
+  List<Widget> _weatherSection(Membership group) {
+    if (group.finished) return const [];
+    final start = _waypoints.isNotEmpty ? _waypoints.first : _route?.points.first;
+    if (start == null) return const [];
+    if (group.tripDate == null) {
+      return [
+        const SizedBox(height: 8),
+        Text(_isLeader
+            ? 'Поставь «Даты сплава», и здесь появится прогноз погоды.'
+            : 'Когда ведущий поставит даты сплава, здесь появится прогноз погоды.'),
+      ];
+    }
+    return [
+      const SizedBox(height: 12),
+      TripWeather(at: start, start: group.tripDate!, end: group.tripEndDate, service: _weather),
+    ];
+  }
+
+  List<Widget> _groupListSection(
+      BuildContext ctx, List<Membership> groups, Future<void> Function(Future<void> Function()) redo) {
+    final others = groups.where((g) => g.code != _group?.code).toList();
+    if (others.isEmpty) return const [];
+    final t = Theme.of(ctx).textTheme;
+    final openRoute = _routeForGroup;
+    return [
+      Text(_group == null ? 'Мои группы' : 'Другие мои группы', style: t.titleMedium),
+      const Text('Нажми на группу, чтобы открыть её маршрут и участников.'),
+      for (final g in others)
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(g.finished ? Icons.flag : Icons.groups_outlined),
+          title: Text(g.name),
+          subtitle: Text('${_groupWhen(g)} · код ${g.code}'),
+          onTap: () {
+            Navigator.pop(ctx);
+            _activateGroup(g);
+          },
+          trailing: PopupMenuButton<String>(
+            onSelected: (action) async {
+              switch (action) {
+                case 'route':
+                  Navigator.pop(ctx);
+                  await _replaceGroupRoute(g);
+                case 'date':
+                  await redo(() async {
+                    final d = await _pickDates(g.tripDate, g.tripEndDate);
+                    if (d != null) await _updateGroup(g, dates: d);
+                  });
+                case 'finish':
+                  await redo(() => _updateGroup(g, finished: !g.finished));
+                case 'leave':
+                  await redo(() => _leaveGroup(g));
+              }
+            },
+            itemBuilder: (_) => [
+              if (g.leaderId == _me?.memberId && openRoute != null && openRoute.id != g.routeId)
+                PopupMenuItem(
+                  value: 'route',
+                  child: Text('Дать группе открытый маршрут (${formatKm(openRoute.lengthM)})'),
+                ),
+              if (g.leaderId == _me?.memberId) ...[
+                const PopupMenuItem(value: 'date', child: Text('Даты сплава')),
+                PopupMenuItem(
+                  value: 'finish',
+                  child: Text(g.finished ? 'Возобновить сплав' : 'Завершить сплав'),
+                ),
+              ],
+              const PopupMenuItem(value: 'leave', child: Text('Выйти из группы')),
+            ],
+          ),
+        ),
+      const Divider(height: 32),
+    ];
+  }
+
+  List<Widget> _newGroupSection(BuildContext ctx) {
+    final t = Theme.of(ctx).textTheme;
+    final openRoute = _routeForGroup;
+    final now = DateTime.now();
+    final nameController = TextEditingController(
+        text: openRoute == null
+            ? 'Сплав ${now.day.toString().padLeft(2, '0')}.${now.month.toString().padLeft(2, '0')}'
+            : openRoute.title.replaceFirst(RegExp(r'^Группа «(.*)»$'), r'$1'));
+    final codeController = TextEditingController();
+    DateTimeRange? date;
+    return [
+      if (!_groupApi.isConfigured)
+        Text('Сервер для групп ещё не подключён в этой сборке.', style: TextStyle(color: Colors.red.shade700)),
+      Text('Новая группа (я ведущий)', style: t.titleMedium),
+      Text(openRoute == null
+          ? 'Сначала открой или построй маршрут: группа получит его.'
+          : 'Группа получит открытый маршрут: ${openRoute.title}, ${formatKm(openRoute.lengthM)}. '
+              'Другие маршруты и группы это не изменит.'),
+      TextField(
+        controller: nameController,
+        decoration: const InputDecoration(labelText: 'Название группы'),
+      ),
+      StatefulBuilder(
+        builder: (ctx, setDate) => Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            icon: const Icon(Icons.event),
+            label: Text(date == null
+                ? 'Даты сплава (необязательно)'
+                : 'Даты: ${formatTripDates(date!.start, date!.end)}'),
+            onPressed: () async {
+              final d = await _pickDates(date?.start, date?.end);
+              if (d != null) setDate(() => date = d);
+            },
+          ),
+        ),
+      ),
+      FilledButton.icon(
+        icon: const Icon(Icons.group_add),
+        label: const Text('Создать группу'),
+        onPressed: openRoute == null
+            ? null
+            : () {
+                Navigator.pop(ctx);
+                final name = nameController.text.trim();
+                _createGroup(name.isEmpty ? 'Сплав' : name, date);
+              },
+      ),
+      const SizedBox(height: 20),
+      Text('Войти по коду (я участник)', style: t.titleMedium),
+      TextField(
+        controller: codeController,
+        textCapitalization: TextCapitalization.characters,
+        decoration: const InputDecoration(labelText: 'Код группы от ведущего'),
+      ),
+      const SizedBox(height: 8),
+      OutlinedButton.icon(
+        icon: const Icon(Icons.login),
+        label: const Text('Войти в группу'),
+        onPressed: () {
+          final code = codeController.text.trim().toUpperCase();
+          if (code.isEmpty) return;
+          Navigator.pop(ctx);
+          _joinGroup(code);
+        },
+      ),
+    ];
   }
 
   String _memberLine(MemberStatus m, DateTime now) {
@@ -1068,20 +1563,18 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   // ---------- Saved routes ----------
 
   Future<void> _openRoute(SavedRoute r) async {
-    if (_isFollower) {
-      setState(() => _error = 'Ты в группе, маршрут задаёт ведущий. Выйди из группы, чтобы открыть свой.');
+    final owner = (await _groupStore.groups()).where((g) => g.routeId == r.id).firstOrNull;
+    if (owner != null) {
+      await _activateGroup(owner);
       return;
     }
+    if (_group != null) await _closeGroup();
     if (_mode == Mode.navigating) await _stopNavigation();
     final opened = await _store.select(r.id!);
     if (opened == null || opened.line.length < 2) return;
     if (opened.id != _saved?.id) await _resetTripStart();
     setState(() => _show(opened));
     await _redraw(fit: true);
-    if (_isLeader) {
-      _leaderRouteDirty = true;
-      unawaited(_syncGroup());
-    }
   }
 
   Future<void> _renameRoute(SavedRoute r) async {
@@ -1103,6 +1596,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     if (name == null || name.isEmpty) return;
     final current = await _store.load();
     final renamed = await _store.save(r.copyWith(name: name));
+    _routesChanged();
     if (current == null || current.id != r.id) {
       if (current != null) {
         await _store.select(current.id!);
@@ -1119,8 +1613,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       builder: (ctx) => AlertDialog(
         title: Text('Удалить «${r.title}»?'),
         content: Text(r.hasOfflineMap
-            ? 'Маршрут и его офлайн-карта удалятся с телефона.'
-            : 'Маршрут удалится с телефона.'),
+            ? 'Маршрут и его офлайн-карта удалятся с телефона${_auth.signedIn ? ' и из облака' : ''}.'
+            : 'Маршрут удалится с телефона${_auth.signedIn ? ' и из облака' : ''}.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Удалить')),
@@ -1129,8 +1623,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     );
     if (ok != true) return;
     await _store.delete(r.id!);
+    _routesChanged();
     final regionId = r.offlineRegionId;
-    if (regionId != null) {
+    final shared = regionId != null && (await _store.all()).any((x) => x.offlineRegionId == regionId);
+    if (regionId != null && !shared) {
       try {
         await deleteOfflineRegion(regionId);
       } on Object {
@@ -1274,6 +1770,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       text = 'Навигатор: держи телефон с GPS, экран не гаснет';
     } else if (_isFollower) {
       text = 'Группа «${_group!.name}»: маршрут от ведущего';
+    } else if (_group != null) {
+      text = 'Группа «${_group!.name}»: ты ведущий. Крестик закроет группу, она останется в списке';
     } else if (_waypoints.isEmpty) {
       text = 'Тапни по реке, где начинаешь сплав, или открой сохранённый маршрут';
     } else if (_route == null) {
@@ -1286,28 +1784,38 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return Card(
       color: _error != null ? Colors.red.shade50 : null,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
-            IconButton(
-              tooltip: 'Мои маршруты',
-              icon: const Icon(Icons.bookmarks_outlined),
-              onPressed: _openRoutesSheet,
-            ),
-            IconButton(
-              tooltip: 'Группа',
-              icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
-                  color: _group == null ? null : Theme.of(context).colorScheme.primary),
-              onPressed: _openGroupSheet,
-            ),
-            if (_waypoints.isNotEmpty && !_isFollower)
+        padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
+        // Up to four buttons share the row with the hint: keep them compact.
+        child: IconButtonTheme(
+          data: IconButtonThemeData(style: IconButton.styleFrom(visualDensity: VisualDensity.compact)),
+          child: Row(
+            children: [
+              Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
               IconButton(
-                tooltip: 'Сбросить',
-                icon: const Icon(Icons.close),
-                onPressed: _reset,
+                tooltip: 'Аккаунт',
+                icon: Icon(_auth.signedIn ? Icons.account_circle : Icons.account_circle_outlined,
+                    color: _auth.signedIn ? Theme.of(context).colorScheme.primary : null),
+                onPressed: _openAccount,
               ),
-          ],
+              IconButton(
+                tooltip: 'Мои маршруты',
+                icon: const Icon(Icons.bookmarks_outlined),
+                onPressed: _openRoutesSheet,
+              ),
+              IconButton(
+                tooltip: 'Группа',
+                icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
+                    color: _group == null ? null : Theme.of(context).colorScheme.primary),
+                onPressed: _openGroupSheet,
+              ),
+              if (_waypoints.isNotEmpty)
+                IconButton(
+                  tooltip: 'Сбросить',
+                  icon: const Icon(Icons.close),
+                  onPressed: _reset,
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -1349,6 +1857,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                 final s = _currentSavedRoute();
                 if (s == null) return;
                 final stored = await _store.save(s);
+                _routesChanged();
                 if (mounted) setState(() => _saved = stored);
               },
             ),
@@ -1463,6 +1972,33 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return parts.join(' · ');
   }
 
+  Future<void> _openChat() async {
+    final group = _group;
+    if (group == null) return;
+    var me = _me ?? await _groupStore.identity();
+    if (!await _askName(me)) return;
+    me = _me!;
+    await _chat.open(group.code, me);
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ChatPage(
+        chat: _chat,
+        groupName: group.name,
+        isLeader: _isLeader,
+        avatarOf: (id, name) {
+          final m = _groupStatus?.members.where((x) => x.memberId == id).firstOrNull;
+          return UserAvatar(
+            url: _avatarUrlOf(id),
+            name: name,
+            color: m == null ? null : _memberColor(m),
+            radius: 14,
+          );
+        },
+        onTapMember: _showMember,
+      ),
+    ));
+  }
+
   Widget _groupPanel() {
     final now = DateTime.now();
     final others = _others;
@@ -1482,6 +2018,18 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                   Expanded(
                     child: Text('${_group!.name} · код ${_group!.code}',
                         style: Theme.of(context).textTheme.labelLarge),
+                  ),
+                  Badge(
+                    isLabelVisible: _chat.unread > 0,
+                    label: Text('${_chat.unread}'),
+                    child: IconButton(
+                      tooltip: 'Чат группы',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(_chat.messages.any((m) => m.pending)
+                          ? Icons.mark_chat_unread_outlined
+                          : Icons.chat_bubble_outline),
+                      onPressed: _openChat,
+                    ),
                   ),
                 ],
               ),

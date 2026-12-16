@@ -16,7 +16,9 @@ class SavedRoute {
     DateTime? createdAt,
     this.offlineRegionId,
     this.allowCanals = false,
-  }) : createdAt = createdAt ?? DateTime.now();
+    DateTime? updatedAt,
+  })  : createdAt = createdAt ?? DateTime.now(),
+        updatedAt = updatedAt ?? createdAt ?? DateTime.now();
 
   final List<GeoPoint> waypoints;
   final List<GeoPoint> line;
@@ -32,6 +34,9 @@ class SavedRoute {
 
   /// The user allowed the route to go along canals.
   final bool allowCanals;
+
+  /// Last change, to tell which copy is newer when syncing with the cloud.
+  final DateTime updatedAt;
 
   bool get hasOfflineMap => offlineRegionId != null;
 
@@ -52,6 +57,7 @@ class SavedRoute {
     double? speedKmh,
     int? offlineRegionId,
     bool clearOffline = false,
+    DateTime? updatedAt,
   }) =>
       SavedRoute(
         waypoints: waypoints,
@@ -62,6 +68,7 @@ class SavedRoute {
         createdAt: createdAt,
         offlineRegionId: clearOffline ? null : (offlineRegionId ?? this.offlineRegionId),
         allowCanals: allowCanals,
+        updatedAt: updatedAt ?? this.updatedAt,
       );
 
   /// The part other phones need (used for group trips).
@@ -79,7 +86,12 @@ class SavedRoute {
         'createdAt': createdAt.toUtc().toIso8601String(),
         'offlineRegionId': offlineRegionId,
         'allowCanals': allowCanals,
+        'updatedAt': updatedAt.toUtc().toIso8601String(),
       };
+
+  /// What goes to the cloud: everything except things that only make sense
+  /// on this phone (the downloaded offline map).
+  Map<String, dynamic> toCloudJson() => toStorageJson()..remove('offlineRegionId');
 
   factory SavedRoute.fromJson(Map<String, dynamic> json) => SavedRoute(
         waypoints: [
@@ -95,6 +107,7 @@ class SavedRoute {
         createdAt: json['createdAt'] is String ? DateTime.tryParse(json['createdAt'] as String) : null,
         offlineRegionId: (json['offlineRegionId'] as num?)?.toInt(),
         allowCanals: json['allowCanals'] == true,
+        updatedAt: json['updatedAt'] is String ? DateTime.tryParse(json['updatedAt'] as String) : null,
       );
 }
 
@@ -104,6 +117,7 @@ class RouteStore {
   static const _listKey = 'routes_v2';
   static const _currentKey = 'current_route_id_v2';
   static const _legacyKey = 'current_route_v1';
+  static const _deletedKey = 'routes_deleted_v1';
 
   /// All saved routes, newest first.
   Future<List<SavedRoute>> all() async {
@@ -129,7 +143,7 @@ class RouteStore {
   Future<SavedRoute> save(SavedRoute route) async {
     final prefs = await SharedPreferences.getInstance();
     await _migrate(prefs);
-    final stored = route.id == null ? route.copyWith(id: newId()) : route;
+    final stored = route.copyWith(id: route.id ?? newId(), updatedAt: DateTime.now());
     final list = _read(prefs)..removeWhere((r) => r.id == stored.id);
     list.insert(0, stored);
     await _write(prefs, list);
@@ -153,6 +167,9 @@ class RouteStore {
     final prefs = await SharedPreferences.getInstance();
     final list = _read(prefs)..removeWhere((r) => r.id == id);
     await _write(prefs, list);
+    // Remember the deletion so the cloud copy gets deleted too.
+    final gone = _readDeleted(prefs)..[id] = DateTime.now();
+    await _writeDeleted(prefs, gone);
     if (prefs.getString(_currentKey) == id) await prefs.remove(_currentKey);
   }
 
@@ -161,6 +178,43 @@ class RouteStore {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_currentKey);
   }
+
+  /// Saves the result of a cloud sync. [routes] replace the list as a whole;
+  /// offline maps downloaded on this phone are kept.
+  Future<void> replaceAll(List<SavedRoute> routes, Map<String, DateTime> deleted) async {
+    final prefs = await SharedPreferences.getInstance();
+    final offline = {for (final r in _read(prefs)) r.id: r.offlineRegionId};
+    final list = [
+      for (final r in routes)
+        offline[r.id] == null ? r : r.copyWith(offlineRegionId: offline[r.id]),
+    ]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    await _write(prefs, list);
+    await _writeDeleted(prefs, deleted);
+    final current = prefs.getString(_currentKey);
+    if (current != null && !list.any((r) => r.id == current)) await prefs.remove(_currentKey);
+  }
+
+  /// Routes deleted on this phone that the cloud may still have.
+  Future<Map<String, DateTime>> deleted() async {
+    final prefs = await SharedPreferences.getInstance();
+    return _readDeleted(prefs);
+  }
+
+  Map<String, DateTime> _readDeleted(SharedPreferences prefs) {
+    final raw = prefs.getString(_deletedKey);
+    if (raw == null) return {};
+    try {
+      return {
+        for (final e in (jsonDecode(raw) as Map<String, dynamic>).entries)
+          e.key: DateTime.parse(e.value as String),
+      };
+    } on Object {
+      return {};
+    }
+  }
+
+  Future<void> _writeDeleted(SharedPreferences prefs, Map<String, DateTime> deleted) => prefs.setString(
+      _deletedKey, jsonEncode({for (final e in deleted.entries) e.key: e.value.toUtc().toIso8601String()}));
 
   static String newId() {
     final r = Random.secure();
