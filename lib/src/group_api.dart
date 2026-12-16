@@ -323,6 +323,31 @@ class GroupApi {
     await _rpc('trip_leave', {'p_code': code, 'p_member_id': memberId, 'p_token': token});
   }
 
+  /// Sends one chat message. Sending the same [clientId] again is safe.
+  Future<Map<String, dynamic>> sendMessage(
+      String code, String memberId, String token, String clientId, String body, DateTime writtenAt) async {
+    final j = await _rpc('trip_send_message', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_client_id': clientId,
+      'p_body': body,
+      'p_written_at': writtenAt.toUtc().toIso8601String(),
+    });
+    return j as Map<String, dynamic>;
+  }
+
+  /// Chat messages newer than [afterId], oldest first.
+  Future<List<Map<String, dynamic>>> messagesSince(String code, String memberId, String token, int afterId) async {
+    final j = await _rpc('trip_messages_since', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_after_id': afterId,
+    });
+    return [for (final m in (j as List? ?? const [])) m as Map<String, dynamic>];
+  }
+
   Future<Object?> _rpc(String fn, Map<String, dynamic> args) async {
     if (!isConfigured) {
       throw GroupException('Групповой режим ещё не подключён к серверу');
@@ -359,6 +384,9 @@ class GroupApi {
     if (body.contains('not a member')) return 'Ты больше не в этой группе';
     if (body.contains('only the leader can change the route')) return 'Маршрут меняет только ведущий';
     if (body.contains('only the leader')) return 'Группу меняет только ведущий';
+    if (body.contains('trip_send_message') || body.contains('trip_messages_since')) {
+      return 'На сервере нет чата: выполни supabase/group_chat.sql в Supabase';
+    }
     if (body.contains('trip_my_groups') ||
         body.contains('trip_update_group') ||
         body.contains('p_trip_date') ||

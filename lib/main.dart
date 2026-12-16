@@ -11,7 +11,9 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'src/account_page.dart';
 import 'src/auth_service.dart';
 import 'src/brouter.dart';
+import 'src/chat_page.dart';
 import 'src/geo.dart';
+import 'src/group_chat.dart';
 import 'src/group_api.dart';
 import 'src/group_store.dart';
 import 'src/power_settings.dart';
@@ -111,6 +113,11 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   // Group trip.
   late final _groupApi = GroupApi(accessToken: _auth.accessToken);
+  late final _chat = GroupChat(_groupApi)..addListener(_chatChanged);
+
+  void _chatChanged() {
+    if (mounted) setState(() {}); // Unread count on the group panel.
+  }
   final _weather = WeatherService();
   Identity? _me;
   Membership? _group;
@@ -159,6 +166,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
+    _chat.dispose();
     _routeSyncTimer?.cancel();
     _gps?.cancel();
     WakelockPlus.disable();
@@ -183,6 +191,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _tripStart = tripStart;
       if (saved != null && saved.line.length >= 2) _show(saved);
     });
+    await _chat.open(_group?.code, _me);
     await _redraw(fit: true);
     unawaited(_syncRoutes());
     await _syncGroup();
@@ -797,6 +806,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         _groupNote = null;
       });
       await _drawMembers();
+      if (_chat.code == group.code) unawaited(_chat.sync());
     } on GroupException catch (e) {
       if (mounted) setState(() => _groupNote = e.message);
     } on Object {
@@ -1050,6 +1060,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _editing = false;
       _show(opened);
     });
+    await _chat.open(g.code, _me);
     await _redraw(fit: true);
     await _syncGroup();
   }
@@ -1065,6 +1076,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _groupNote = null;
       _pendingReport = null;
     });
+    await _chat.open(null, _me);
     await _drawMembers();
   }
 
@@ -1092,6 +1104,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       // Offline: leave on this phone anyway.
     }
     await _groupStore.leaveGroup(g.code);
+    if (_chat.code == g.code) await _chat.open(null, _me);
+    await GroupChat.forget(g.code);
     if (_group?.code == g.code && mounted) {
       setState(() {
         _group = null;
@@ -1889,6 +1903,19 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return parts.join(' · ');
   }
 
+  Future<void> _openChat() async {
+    final group = _group;
+    if (group == null) return;
+    var me = _me ?? await _groupStore.identity();
+    if (!await _askName(me)) return;
+    me = _me!;
+    await _chat.open(group.code, me);
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ChatPage(chat: _chat, groupName: group.name),
+    ));
+  }
+
   Widget _groupPanel() {
     final now = DateTime.now();
     final others = _others;
@@ -1908,6 +1935,18 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                   Expanded(
                     child: Text('${_group!.name} · код ${_group!.code}',
                         style: Theme.of(context).textTheme.labelLarge),
+                  ),
+                  Badge(
+                    isLabelVisible: _chat.unread > 0,
+                    label: Text('${_chat.unread}'),
+                    child: IconButton(
+                      tooltip: 'Чат группы',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(_chat.messages.any((m) => m.pending)
+                          ? Icons.mark_chat_unread_outlined
+                          : Icons.chat_bubble_outline),
+                      onPressed: _openChat,
+                    ),
                   ),
                 ],
               ),
