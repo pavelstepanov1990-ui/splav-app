@@ -104,9 +104,24 @@ void main() {
   });
 
   group('river routing', () {
+    // A fake BRouter server: answers profile uploads, counts route requests.
+    http.Response Function(http.Request) server({
+      required http.Response Function(String profile) route,
+      void Function()? onUpload,
+    }) =>
+        (req) {
+          if (req.method == 'POST') {
+            onUpload?.call();
+            final strict = req.body.contains('waterway=canal 100000');
+            return http.Response(jsonEncode({'profileid': strict ? 'custom_river' : 'custom_canal'}), 200);
+          }
+          return route(req.url.queryParameters['profile']!);
+        };
+
     test('tries again after a dropped request', () async {
       var calls = 0;
-      final client = BRouterClient(client: MockClient((_) async {
+      final client = BRouterClient(client: MockClient((req) async {
+        if (req.method == 'POST') return http.Response('{"profileid":"custom_1"}', 200);
         calls++;
         if (calls == 1) throw http.ClientException('Connection reset');
         return http.Response(_geojson, 200);
@@ -117,24 +132,119 @@ void main() {
     });
 
     test('says the server is busy, not that there is no internet', () async {
-      final client = BRouterClient(client: MockClient((_) async => http.Response('overloaded', 503)));
+      final client = BRouterClient(client: MockClient((req) async => req.method == 'POST'
+          ? http.Response('{"profileid":"custom_1"}', 200)
+          : http.Response('overloaded', 503)));
       expect(
         () => client.riverRoute([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]),
         throwsA(isA<BRouterException>().having((e) => e.message, 'message', contains('перегружен'))),
       );
     });
 
-    test('a point off the river is not retried', () async {
-      var calls = 0;
-      final client = BRouterClient(client: MockClient((_) async {
-        calls++;
-        return http.Response('from-position not mapped in existing datafile', 400);
-      }));
+    test('a point off the river is not retried, only tried once more with canals', () async {
+      final asked = <String>[];
+      final client = BRouterClient(client: MockClient((req) async => server(route: (profile) {
+            asked.add(profile);
+            return http.Response('from-position not mapped in existing datafile', 400);
+          })(req)));
       await expectLater(
         client.riverRoute([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]),
-        throwsA(isA<BRouterException>()),
+        throwsA(isA<BRouterException>().having((e) => e.message, 'message', contains('реку'))),
       );
-      expect(calls, 1);
+      expect(asked, ['custom_river', 'custom_canal']);
+    });
+
+    test('keeps to rivers and does not touch canals when a river way exists', () async {
+      final asked = <String>[];
+      final client = BRouterClient(client: MockClient((req) async => server(route: (profile) {
+            asked.add(profile);
+            return http.Response(_geojson, 200);
+          })(req)));
+      final r = await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]);
+      expect(asked, ['custom_river']);
+      expect(r.mode, WaterMode.riverOnly);
+      expect(r.warning, isNull);
+    });
+
+    test('falls back to canals only when rivers cannot join the points', () async {
+      final client = BRouterClient(client: MockClient((req) async => server(
+          route: (profile) => profile == 'custom_river'
+              ? http.Response('no track found', 400)
+              : http.Response(_lyubcha, 200))(req)));
+      final r = await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]);
+      expect(r.mode, WaterMode.withCanals);
+      expect(r.canalM, 8727);
+      expect(r.warning, contains('по каналу'));
+    });
+
+    test('canals switched on by the user go straight to the canal profile', () async {
+      final asked = <String>[];
+      final client = BRouterClient(client: MockClient((req) async => server(route: (profile) {
+            asked.add(profile);
+            return http.Response(_geojson, 200);
+          })(req)));
+      await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)], allowCanals: true);
+      expect(asked, ['custom_canal']);
+    });
+
+    test('uploads the profile once, and again after a server error', () async {
+      var uploads = 0;
+      var gets = 0;
+      final client = BRouterClient(client: MockClient((req) async => server(
+          onUpload: () => uploads++,
+          route: (_) {
+            gets++;
+            return gets == 2 ? http.Response('', 500) : http.Response(_geojson, 200);
+          })(req)));
+      await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]);
+      expect(uploads, 1);
+      await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]);
+      expect(uploads, 2);
+      expect(gets, 3);
+    });
+
+    test('uses the stock river profile if the server refuses ours', () async {
+      final asked = <String>[];
+      final client = BRouterClient(client: MockClient((req) async {
+        if (req.method == 'POST') return http.Response('no', 403);
+        asked.add(req.url.queryParameters['profile']!);
+        return http.Response(_geojson, 200);
+      }));
+      await client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]);
+      expect(asked, ['river']);
+    });
+
+    test('counts km on canals and against the flow (Neman near Lyubcha)', () {
+      final r = BRouterClient.parseResult(_lyubcha);
+      expect(r.canalM, 8727);
+      expect(r.upstreamM, 9711);
+      expect(r.warning, allOf(contains('8,7 км по каналу'), contains('9,7 км против течения')));
+    });
+
+    test('the river-only profile forbids canals, the other only penalises them', () {
+      expect(brouterProfile(WaterMode.riverOnly), contains('waterway=canal 100000'));
+      expect(brouterProfile(WaterMode.withCanals), contains('waterway=canal 40'));
+      expect(brouterProfile(WaterMode.riverOnly), contains('reversedirection=yes'));
+    });
+
+    test('remembers that canals were allowed for a route', () {
+      final r = SavedRoute(
+          waypoints: const [GeoPoint(54, 27), GeoPoint(54, 27.1)],
+          line: const [GeoPoint(54, 27), GeoPoint(54, 27.1)],
+          speedKmh: 4,
+          allowCanals: true);
+      expect(SavedRoute.fromJson(r.toStorageJson()).allowCanals, isTrue);
+      expect(SavedRoute.fromJson(r.toJson()).allowCanals, isFalse);
     });
   });
 }
+
+// What brouter.de's stock `river` profile returned for Stolbtsy -> Lyubcha:
+// 9.7 km up a tributary and 8.7 km of melioration canal.
+const _lyubcha = '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{'
+    '"track-length":"101868","messages":['
+    '["Longitude","Latitude","Elevation","Distance","CostPerKm","ElevCost","TurnCost","NodeCost","InitialCost","WayTags","NodeTags","Time","Energy"],'
+    '["26180820","53682730","131","83430","1000","0","0","0","0","waterway=river","","0","0"],'
+    '["26077955","53701132","130","9711","1000","0","0","0","0","reversedirection=yes waterway=river","","0","0"],'
+    '["26076636","53751192","129","8727","1000","0","0","0","0","waterway=canal","","0","0"]]},'
+    '"geometry":{"type":"LineString","coordinates":[[26.74,53.47],[26.07,53.75]]}}]}';

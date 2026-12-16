@@ -15,6 +15,7 @@ class SavedRoute {
     this.name,
     DateTime? createdAt,
     this.offlineRegionId,
+    this.allowCanals = false,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final List<GeoPoint> waypoints;
@@ -28,6 +29,9 @@ class SavedRoute {
 
   /// The downloaded offline map for this route, if any.
   final int? offlineRegionId;
+
+  /// The user allowed the route to go along canals.
+  final bool allowCanals;
 
   bool get hasOfflineMap => offlineRegionId != null;
 
@@ -57,6 +61,7 @@ class SavedRoute {
         name: name ?? this.name,
         createdAt: createdAt,
         offlineRegionId: clearOffline ? null : (offlineRegionId ?? this.offlineRegionId),
+        allowCanals: allowCanals,
       );
 
   /// The part other phones need (used for group trips).
@@ -73,6 +78,7 @@ class SavedRoute {
         'name': name,
         'createdAt': createdAt.toUtc().toIso8601String(),
         'offlineRegionId': offlineRegionId,
+        'allowCanals': allowCanals,
       };
 
   factory SavedRoute.fromJson(Map<String, dynamic> json) => SavedRoute(
@@ -88,6 +94,7 @@ class SavedRoute {
         name: json['name'] as String?,
         createdAt: json['createdAt'] is String ? DateTime.tryParse(json['createdAt'] as String) : null,
         offlineRegionId: (json['offlineRegionId'] as num?)?.toInt(),
+        allowCanals: json['allowCanals'] == true,
       );
 }
 

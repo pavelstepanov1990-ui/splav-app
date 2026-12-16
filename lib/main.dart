@@ -71,6 +71,12 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   final List<GeoPoint> _waypoints = [];
   RouteLine? _route;
 
+  // Correcting a built route: taps add points the route must pass.
+  bool _editing = false;
+  bool _allowCanals = false;
+  final List<GeoPoint> _addedVias = [];
+  String? _routeWarning;
+
   /// The open route as stored on the phone (name, offline map).
   SavedRoute? _saved;
   double _speedKmh = 4.0;
@@ -171,6 +177,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       ..addAll(saved.waypoints);
     _route = RouteLine(saved.line);
     _speedKmh = saved.speedKmh;
+    _allowCanals = saved.allowCanals;
+    _editing = false;
+    _addedVias.clear();
+    _routeWarning = null;
     _offlineDone = null;
     _error = null;
   }
@@ -178,7 +188,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   SavedRoute? _currentSavedRoute() {
     final route = _route;
     if (route == null) return null;
-    final base = SavedRoute(waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh);
+    final base = SavedRoute(
+        waypoints: List.of(_waypoints), line: route.points, speedKmh: _speedKmh, allowCanals: _allowCanals);
     final saved = _saved;
     if (saved == null) return base;
     return SavedRoute(
@@ -189,6 +200,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       name: saved.name,
       createdAt: saved.createdAt,
       offlineRegionId: saved.offlineRegionId,
+      allowCanals: _allowCanals,
     );
   }
 
@@ -213,17 +225,52 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       return;
     }
     final p = GeoPoint(at.latitude, at.longitude);
+    final route = _route;
+    if (_editing && route != null) {
+      // Correction: the route must pass this point. Put it between the
+      // waypoints it lies between along the current route.
+      final along = route.alongOf(p);
+      var index = 1;
+      while (index < _waypoints.length - 1 && route.alongOf(_waypoints[index]) <= along) {
+        index++;
+      }
+      setState(() {
+        _error = null;
+        _waypoints.insert(index, p);
+        _addedVias.add(p);
+      });
+      await _redraw();
+      await _buildRoute(added: p);
+      return;
+    }
     setState(() {
       _error = null;
       if (_route != null) {
         // A new tap after a finished route starts a new plan.
         _waypoints.clear();
         _route = null;
+        _allowCanals = false;
+        _addedVias.clear();
+        _routeWarning = null;
       }
       _waypoints.add(p);
     });
     await _redraw();
-    if (_waypoints.length >= 2) await _buildRoute();
+    if (_waypoints.length >= 2) await _buildRoute(added: p);
+  }
+
+  /// Takes back the last point added while correcting.
+  Future<void> _undoVia() async {
+    if (_addedVias.isEmpty || _busy) return;
+    final last = _addedVias.removeLast();
+    setState(() => _waypoints.remove(last));
+    await _buildRoute();
+  }
+
+  Future<void> _setAllowCanals(bool v) async {
+    if (_busy) return;
+    setState(() => _allowCanals = v);
+    await _buildRoute();
   }
 
   Future<void> _redraw({bool fit = false}) async {
@@ -245,10 +292,11 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     for (var i = 0; i < _waypoints.length; i++) {
       final p = _waypoints[i];
       final isStart = i == 0;
+      final isFinish = i == _waypoints.length - 1 && i > 0;
       await map.addCircle(CircleOptions(
         geometry: LatLng(p.lat, p.lon),
-        circleRadius: 9,
-        circleColor: isStart ? '#16A34A' : '#DC2626',
+        circleRadius: isStart || isFinish ? 9 : 7,
+        circleColor: isStart ? '#16A34A' : (isFinish ? '#DC2626' : '#F59E0B'),
         circleStrokeColor: '#FFFFFF',
         circleStrokeWidth: 3,
       ));
@@ -268,24 +316,36 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   // ---------- Route ----------
 
-  Future<void> _buildRoute() async {
+  /// Builds the route through [_waypoints]. If it fails, [added] (the point
+  /// just tapped) is taken back.
+  Future<void> _buildRoute({GeoPoint? added}) async {
     setState(() => _busy = true);
     try {
-      final line = await _router.riverRoute(_waypoints);
+      final result = await _router.route(_waypoints, allowCanals: _allowCanals);
+      final line = result.points;
       final route = RouteLine(line);
-      // Waypoints were cleared on the first tap, so this is a new route,
-      // unless the leader rebuilds the group route.
-      final keepId = _isLeader ? _saved?.id : null;
+      // A corrected route stays the same saved route (name, offline map).
+      // So does the leader's rebuilt group route.
+      final previous = _saved;
+      final keep = previous != null && (_isLeader || _editing || added == null);
       final saved = await _store.save(SavedRoute(
         waypoints: List.of(_waypoints),
         line: line,
         speedKmh: _speedKmh,
-        id: keepId,
-        name: keepId == null ? null : _saved?.name,
+        id: keep ? previous.id : null,
+        name: keep ? previous.name : null,
+        createdAt: keep ? previous.createdAt : null,
+        offlineRegionId: keep ? previous.offlineRegionId : null,
+        allowCanals: _allowCanals,
       ));
       setState(() {
         _route = route;
         _saved = saved;
+        _error = null;
+        _routeWarning = result.warning;
+        if (result.mode == WaterMode.withCanals && !_allowCanals && result.canalM >= 200) {
+          _routeWarning = 'Только по рекам точки не соединить, пришлось через канал. ${result.warning}';
+        }
       });
       await _resetTripStart();
       await _redraw(fit: true);
@@ -296,7 +356,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     } on Object catch (e) {
       setState(() {
         _error = e is BRouterException ? e.message : 'Маршрут не построился: $e';
-        _waypoints.removeLast();
+        if (added != null) {
+          _waypoints.remove(added);
+          _addedVias.remove(added);
+        }
       });
       await _redraw();
     } finally {
@@ -318,6 +381,10 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       _saved = null;
       _error = null;
       _offlineDone = null;
+      _editing = false;
+      _allowCanals = false;
+      _addedVias.clear();
+      _routeWarning = null;
     });
     await _redraw();
   }
@@ -421,6 +488,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     _tripStart ??= await _groupStore.tripStart();
     setState(() {
       _mode = Mode.navigating;
+      _editing = false;
       _error = null;
     });
     _gps = Geolocator.getPositionStream(locationSettings: _locationSettings()).listen((pos) {
@@ -1210,6 +1278,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       text = 'Тапни по реке, где начинаешь сплав, или открой сохранённый маршрут';
     } else if (_route == null) {
       text = 'Теперь тапни по реке, где финиш';
+    } else if (_editing) {
+      text = 'Тапни по реке, где должен пройти маршрут. Маршрут перестроится через эту точку.';
     } else {
       text = 'Новый тап по карте начнёт новый маршрут';
     }
@@ -1257,6 +1327,17 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
             Text(formatKm(route.lengthM),
                 style: Theme.of(context).textTheme.displaySmall),
             Text('по руслу · ${formatDuration(route.lengthM, _speedKmh)} при ${_speedKmh.toStringAsFixed(1)} км/ч'),
+            if (_routeWarning != null)
+              Container(
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(_routeWarning!),
+              ),
+            if (!_isFollower) _correctionControls(),
             Slider(
               value: _speedKmh,
               min: 2,
@@ -1308,6 +1389,50 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
           ],
         ),
       ),
+    );
+  }
+
+  Widget _correctionControls() {
+    if (!_editing) {
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          icon: const Icon(Icons.edit_location_alt_outlined),
+          label: const Text('Поправить маршрут'),
+          onPressed: _busy ? null : () => setState(() => _editing = true),
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: const Text('Можно по каналам'),
+          subtitle: const Text('Обычно выключено: мелиоративные каналы и канавы не для сплава'),
+          value: _allowCanals,
+          onChanged: _busy ? null : _setAllowCanals,
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.undo),
+                label: const Text('Убрать точку'),
+                onPressed: _addedVias.isEmpty || _busy ? null : _undoVia,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: FilledButton.tonal(
+                onPressed: () => setState(() => _editing = false),
+                child: const Text('Готово'),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
