@@ -19,6 +19,8 @@ import 'src/route_store.dart';
 import 'src/route_sync.dart';
 import 'src/social_sign_in.dart';
 import 'src/trip_stats.dart';
+import 'src/weather.dart';
+import 'src/weather_view.dart';
 
 /// Free OpenStreetMap vector style, no API key, allowed to be stored offline.
 const String kMapStyle = 'https://tiles.openfreemap.org/styles/liberty';
@@ -109,6 +111,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   // Group trip.
   late final _groupApi = GroupApi(accessToken: _auth.accessToken);
+  final _weather = WeatherService();
   Identity? _me;
   Membership? _group;
   GroupStatus? _groupStatus;
@@ -1252,6 +1255,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return [
       Text(group.name, style: t.titleLarge),
       Text(_groupWhen(group)),
+      ..._weatherSection(group),
       const SizedBox(height: 8),
       Row(
         children: [
@@ -1318,6 +1322,25 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         ],
       ),
       const Divider(height: 32),
+    ];
+  }
+
+  /// Forecast at the start of the group's route for its dates.
+  List<Widget> _weatherSection(Membership group) {
+    if (group.finished) return const [];
+    final start = _waypoints.isNotEmpty ? _waypoints.first : _route?.points.first;
+    if (start == null) return const [];
+    if (group.tripDate == null) {
+      return [
+        const SizedBox(height: 8),
+        Text(_isLeader
+            ? 'Поставь «Даты сплава», и здесь появится прогноз погоды.'
+            : 'Когда ведущий поставит даты сплава, здесь появится прогноз погоды.'),
+      ];
+    }
+    return [
+      const SizedBox(height: 12),
+      TripWeather(at: start, start: group.tripDate!, end: group.tripEndDate, service: _weather),
     ];
   }
 
