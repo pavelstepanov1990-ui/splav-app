@@ -8,12 +8,16 @@ import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'src/account_page.dart';
+import 'src/auth_service.dart';
 import 'src/brouter.dart';
 import 'src/geo.dart';
 import 'src/group_api.dart';
 import 'src/group_store.dart';
 import 'src/power_settings.dart';
 import 'src/route_store.dart';
+import 'src/route_sync.dart';
+import 'src/social_sign_in.dart';
 import 'src/trip_stats.dart';
 
 /// Free OpenStreetMap vector style, no API key, allowed to be stored offline.
@@ -95,8 +99,16 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   final _groupStore = GroupStore();
   TripStart? _tripStart;
 
+  // Account (optional) and cloud backup of routes.
+  final _auth = AuthService();
+  late final _social = SocialSignIn(_auth.api);
+  final _routeSync = RouteSync();
+  Timer? _routeSyncTimer;
+  bool _routeSyncing = false;
+  DateTime? _lastRouteSync;
+
   // Group trip.
-  final _groupApi = GroupApi();
+  late final _groupApi = GroupApi(accessToken: _auth.accessToken);
   Identity? _me;
   Membership? _group;
   GroupStatus? _groupStatus;
@@ -136,6 +148,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       // Opening the app always brings the group up to date.
       setState(() {});
       _syncGroup();
+      _syncRoutes();
     }
   }
 
@@ -143,6 +156,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
+    _routeSyncTimer?.cancel();
     _gps?.cancel();
     WakelockPlus.disable();
     super.dispose();
@@ -150,6 +164,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<void> _restore() async {
     _power = await PowerSettings.load();
+    await _auth.restore();
     final me = await _groupStore.identity();
     final group = await _groupStore.membership();
     final status = group == null ? null : await _groupStore.lastStatus();
@@ -166,7 +181,64 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       if (saved != null && saved.line.length >= 2) _show(saved);
     });
     await _redraw(fit: true);
+    unawaited(_syncRoutes());
     await _syncGroup();
+  }
+
+  // ---------- Account ----------
+
+  /// Backs up routes to the account. Returns an error text, or null.
+  Future<String?> _syncRoutes() async {
+    if (!_auth.signedIn || _routeSyncing) return null;
+    _routeSyncing = true;
+    try {
+      final token = await _auth.accessToken();
+      if (token == null) return null;
+      final changed = await _routeSync.sync(token);
+      _lastRouteSync = DateTime.now();
+      if (changed && mounted) {
+        // Another phone may have renamed or changed the open route.
+        final open = await _store.load();
+        if (mounted && open != null && open.id == _saved?.id && _mode == Mode.planning && !_isFollower) {
+          setState(() => _show(open));
+          await _redraw();
+        }
+      }
+      return null;
+    } on Object {
+      return 'Нет связи с сервером. Маршруты сохранены на телефоне и уйдут в облако, когда будет интернет.';
+    } finally {
+      _routeSyncing = false;
+    }
+  }
+
+  /// Syncs a little later, so several quick changes go in one go.
+  void _routesChanged() {
+    if (!_auth.signedIn) return;
+    _routeSyncTimer?.cancel();
+    _routeSyncTimer = Timer(const Duration(seconds: 5), _syncRoutes);
+  }
+
+  Future<void> _openAccount() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => AccountPage(
+        auth: _auth,
+        social: _social,
+        onSignedIn: () async {
+          // The account name is the name others see in groups.
+          final name = _auth.session?.name;
+          if (name != null && name.trim().isNotEmpty) {
+            await _groupStore.saveName(name.trim());
+            _me = await _groupStore.identity();
+          }
+          await _syncRoutes();
+        },
+        syncNow: _syncRoutes,
+        lastSync: () => _lastRouteSync,
+        onSignedOut: () async => _lastRouteSync = null,
+      ),
+    ));
+    if (mounted) setState(() {});
   }
 
   /// Puts [saved] on the screen. Call inside setState.
@@ -338,6 +410,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         offlineRegionId: keep ? previous.offlineRegionId : null,
         allowCanals: _allowCanals,
       ));
+      _routesChanged();
       setState(() {
         _route = route;
         _saved = saved;
@@ -748,6 +821,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       // it is better than none.
       offlineRegionId: previous?.offlineRegionId,
     ));
+    _routesChanged();
     if (!mounted) return;
     setState(() {
       _show(saved);
@@ -801,6 +875,12 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   Future<bool> _askName(Identity me) async {
     if (me.name.trim().isNotEmpty) return true;
+    final accountName = _auth.session?.name?.trim();
+    if (accountName != null && accountName.isNotEmpty) {
+      await _groupStore.saveName(accountName);
+      _me = await _groupStore.identity();
+      return true;
+    }
     final controller = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -1103,6 +1183,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     if (name == null || name.isEmpty) return;
     final current = await _store.load();
     final renamed = await _store.save(r.copyWith(name: name));
+    _routesChanged();
     if (current == null || current.id != r.id) {
       if (current != null) {
         await _store.select(current.id!);
@@ -1119,8 +1200,8 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
       builder: (ctx) => AlertDialog(
         title: Text('Удалить «${r.title}»?'),
         content: Text(r.hasOfflineMap
-            ? 'Маршрут и его офлайн-карта удалятся с телефона.'
-            : 'Маршрут удалится с телефона.'),
+            ? 'Маршрут и его офлайн-карта удалятся с телефона${_auth.signedIn ? ' и из облака' : ''}.'
+            : 'Маршрут удалится с телефона${_auth.signedIn ? ' и из облака' : ''}.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Удалить')),
@@ -1129,6 +1210,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     );
     if (ok != true) return;
     await _store.delete(r.id!);
+    _routesChanged();
     final regionId = r.offlineRegionId;
     if (regionId != null) {
       try {
@@ -1286,28 +1368,38 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     return Card(
       color: _error != null ? Colors.red.shade50 : null,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
-            IconButton(
-              tooltip: 'Мои маршруты',
-              icon: const Icon(Icons.bookmarks_outlined),
-              onPressed: _openRoutesSheet,
-            ),
-            IconButton(
-              tooltip: 'Группа',
-              icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
-                  color: _group == null ? null : Theme.of(context).colorScheme.primary),
-              onPressed: _openGroupSheet,
-            ),
-            if (_waypoints.isNotEmpty && !_isFollower)
+        padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
+        // Up to four buttons share the row with the hint: keep them compact.
+        child: IconButtonTheme(
+          data: IconButtonThemeData(style: IconButton.styleFrom(visualDensity: VisualDensity.compact)),
+          child: Row(
+            children: [
+              Expanded(child: Text(text, style: const TextStyle(fontSize: 16))),
               IconButton(
-                tooltip: 'Сбросить',
-                icon: const Icon(Icons.close),
-                onPressed: _reset,
+                tooltip: 'Аккаунт',
+                icon: Icon(_auth.signedIn ? Icons.account_circle : Icons.account_circle_outlined,
+                    color: _auth.signedIn ? Theme.of(context).colorScheme.primary : null),
+                onPressed: _openAccount,
               ),
-          ],
+              IconButton(
+                tooltip: 'Мои маршруты',
+                icon: const Icon(Icons.bookmarks_outlined),
+                onPressed: _openRoutesSheet,
+              ),
+              IconButton(
+                tooltip: 'Группа',
+                icon: Icon(_group == null ? Icons.group_outlined : Icons.groups,
+                    color: _group == null ? null : Theme.of(context).colorScheme.primary),
+                onPressed: _openGroupSheet,
+              ),
+              if (_waypoints.isNotEmpty && !_isFollower)
+                IconButton(
+                  tooltip: 'Сбросить',
+                  icon: const Icon(Icons.close),
+                  onPressed: _reset,
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -1349,6 +1441,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                 final s = _currentSavedRoute();
                 if (s == null) return;
                 final stored = await _store.save(s);
+                _routesChanged();
                 if (mounted) setState(() => _saved = stored);
               },
             ),

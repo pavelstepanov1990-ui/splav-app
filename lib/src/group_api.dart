@@ -166,10 +166,14 @@ class PositionReport {
 /// native packages. Every call needs a network; callers treat a failure as
 /// "no signal right now" and try again later.
 class GroupApi {
-  GroupApi({http.Client? client, String? url, String? key})
+  GroupApi({http.Client? client, String? url, String? key, this.accessToken})
       : _client = client ?? http.Client(),
         _url = url ?? kSupabaseUrl,
         _key = key ?? kSupabaseKey;
+
+  /// The signed-in user's key, so the server links the group to the
+  /// account. Returns null when nobody is signed in.
+  final Future<String?> Function()? accessToken;
 
   final http.Client _client;
   final String _url;
@@ -267,12 +271,22 @@ class GroupApi {
     if (!isConfigured) {
       throw GroupException('Групповой режим ещё не подключён к серверу');
     }
+    String? user;
+    try {
+      user = await accessToken?.call();
+    } on Object {
+      user = null;
+    }
     final headers = {
       'apikey': _key,
       'Content-Type': 'application/json',
-      // Old-style keys are JWTs and also go in Authorization; new
-      // "sb_publishable_" keys must only be sent as apikey.
-      if (_key.startsWith('eyJ')) 'Authorization': 'Bearer $_key',
+      // A signed-in user's key goes in Authorization. Without one, old-style
+      // keys are JWTs and also go there; new "sb_publishable_" keys must
+      // only be sent as apikey.
+      if (user != null)
+        'Authorization': 'Bearer $user'
+      else if (_key.startsWith('eyJ'))
+        'Authorization': 'Bearer $_key',
     };
     final response = await _client
         .post(Uri.parse('$_url/rest/v1/rpc/$fn'), headers: headers, body: jsonEncode(args))
