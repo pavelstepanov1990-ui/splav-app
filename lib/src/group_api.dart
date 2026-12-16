@@ -68,7 +68,12 @@ class GroupStatus {
     required this.routeVersion,
     required this.members,
     required this.fetchedAt,
+    this.tripDate,
+    this.finished = false,
   });
+
+  final DateTime? tripDate;
+  final bool finished;
 
   final String code;
   final String name;
@@ -89,6 +94,8 @@ class GroupStatus {
             MemberStatus.fromJson(m as Map<String, dynamic>),
         ],
         fetchedAt: fetchedAt ?? _time(j['fetched_at']) ?? DateTime.now(),
+        tripDate: _time(j['trip_date']),
+        finished: j['finished'] == true || j['finished_at'] is String,
       );
 
   Map<String, dynamic> toJson() => {
@@ -98,6 +105,8 @@ class GroupStatus {
         'route_version': routeVersion,
         'members': [for (final m in members) m.toJson()],
         'fetched_at': fetchedAt.toUtc().toIso8601String(),
+        'trip_date': tripDate == null ? null : _isoDate(tripDate!),
+        'finished': finished,
       };
 }
 
@@ -109,7 +118,12 @@ class JoinedGroup {
     required this.leaderId,
     required this.route,
     required this.routeVersion,
+    this.tripDate,
+    this.finished = false,
   });
+
+  final DateTime? tripDate;
+  final bool finished;
 
   final String code;
   final String name;
@@ -187,8 +201,10 @@ class GroupApi {
     required String token,
     required String memberName,
     required Map<String, dynamic> route,
+    DateTime? tripDate,
   }) async {
     final code = await _rpc('trip_create_group', {
+      if (tripDate != null) 'p_trip_date': _isoDate(tripDate),
       'p_name': name,
       'p_member_id': memberId,
       'p_token': token,
@@ -216,7 +232,36 @@ class GroupApi {
       leaderId: j['leader_id'] as String,
       route: j['route'] as Map<String, dynamic>,
       routeVersion: (j['route_version'] as num).toInt(),
+      tripDate: _time(j['trip_date']),
+      finished: j['finished_at'] is String,
     );
+  }
+
+  /// All groups of this phone, as raw rows (see Membership.fromJson).
+  Future<List<Map<String, dynamic>>> myGroups(String memberId, String token) async {
+    final j = await _rpc('trip_my_groups', {'p_member_id': memberId, 'p_token': token});
+    return [for (final g in (j as List? ?? const [])) g as Map<String, dynamic>];
+  }
+
+  /// Leader only: rename, set or clear the date, finish or reopen the trip.
+  Future<void> updateGroup(
+    String code,
+    String memberId,
+    String token, {
+    String? name,
+    DateTime? tripDate,
+    bool clearDate = false,
+    bool? finished,
+  }) async {
+    await _rpc('trip_update_group', {
+      'p_code': code,
+      'p_member_id': memberId,
+      'p_token': token,
+      'p_name': name,
+      'p_trip_date': tripDate == null ? null : _isoDate(tripDate),
+      'p_clear_date': clearDate,
+      'p_finished': finished,
+    });
   }
 
   Future<int> updateRoute(String code, String memberId, String token, Map<String, dynamic> route) async {
@@ -301,7 +346,11 @@ class GroupApi {
   static String _explain(String body) {
     if (body.contains('group not found')) return 'Группа с таким кодом не найдена';
     if (body.contains('not a member')) return 'Ты больше не в этой группе';
-    if (body.contains('only the leader')) return 'Маршрут меняет только ведущий';
+    if (body.contains('only the leader can change the route')) return 'Маршрут меняет только ведущий';
+    if (body.contains('only the leader')) return 'Группу меняет только ведущий';
+    if (body.contains('trip_my_groups') || body.contains('trip_update_group') || body.contains('p_trip_date')) {
+      return 'На сервере нет функций для нескольких групп: выполни supabase/groups_v2.sql в Supabase';
+    }
     final short = body.length > 160 ? '${body.substring(0, 160)}…' : body;
     return 'Сервер ответил ошибкой: $short';
   }
@@ -315,3 +364,6 @@ class GroupException implements Exception {
 }
 
 DateTime? _time(Object? v) => v is String ? DateTime.tryParse(v) : null;
+
+String _isoDate(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';

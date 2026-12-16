@@ -14,13 +14,17 @@ class Identity {
   final String name;
 }
 
-/// The group this phone is in.
+/// A group this phone is in. A phone can be in many groups (one per trip);
+/// one of them is open at a time.
 class Membership {
   const Membership({
     required this.code,
     required this.name,
     required this.leaderId,
     required this.routeVersion,
+    this.tripDate,
+    this.finished = false,
+    this.memberCount,
   });
 
   final String code;
@@ -28,18 +32,80 @@ class Membership {
   final String leaderId;
   final int routeVersion;
 
-  Membership withRouteVersion(int v) =>
-      Membership(code: code, name: name, leaderId: leaderId, routeVersion: v);
+  /// The day of the trip, if the leader set one.
+  final DateTime? tripDate;
 
-  Map<String, dynamic> toJson() =>
-      {'code': code, 'name': name, 'leader_id': leaderId, 'route_version': routeVersion};
+  /// The leader ended the trip.
+  final bool finished;
+
+  /// People in the group, as last seen on the server.
+  final int? memberCount;
+
+  /// The id of this group's route in "Мои маршруты".
+  String get routeId => routeIdFor(code);
+
+  static String routeIdFor(String code) => 'group-$code';
+
+  Membership copyWith({
+    String? name,
+    int? routeVersion,
+    DateTime? tripDate,
+    bool clearDate = false,
+    bool? finished,
+    int? memberCount,
+  }) =>
+      Membership(
+        code: code,
+        name: name ?? this.name,
+        leaderId: leaderId,
+        routeVersion: routeVersion ?? this.routeVersion,
+        tripDate: clearDate ? null : (tripDate ?? this.tripDate),
+        finished: finished ?? this.finished,
+        memberCount: memberCount ?? this.memberCount,
+      );
+
+  Membership withRouteVersion(int v) => copyWith(routeVersion: v);
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'name': name,
+        'leader_id': leaderId,
+        'route_version': routeVersion,
+        'trip_date': tripDate == null ? null : formatIsoDate(tripDate!),
+        'finished': finished,
+        'members': memberCount,
+      };
 
   factory Membership.fromJson(Map<String, dynamic> j) => Membership(
         code: j['code'] as String,
         name: j['name'] as String,
         leaderId: j['leader_id'] as String,
-        routeVersion: (j['route_version'] as num).toInt(),
+        routeVersion: (j['route_version'] as num?)?.toInt() ?? 1,
+        tripDate: j['trip_date'] is String ? DateTime.tryParse(j['trip_date'] as String) : null,
+        finished: j['finished'] == true || j['finished_at'] is String,
+        memberCount: (j['members'] as num?)?.toInt(),
       );
+}
+
+/// "2027-01-20" for the server.
+String formatIsoDate(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+/// "20.01.2027" for people.
+String formatDate(DateTime d) =>
+    '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
+
+/// Groups in the order a guide wants them: upcoming by date first, then
+/// groups with no date, then finished ones.
+List<Membership> sortGroups(List<Membership> groups) {
+  int rank(Membership m) => m.finished ? 2 : (m.tripDate == null ? 1 : 0);
+  return [...groups]..sort((a, b) {
+      final r = rank(a).compareTo(rank(b));
+      if (r != 0) return r;
+      final da = a.tripDate, db = b.tripDate;
+      if (da != null && db != null) return da.compareTo(db);
+      return a.name.compareTo(b.name);
+    });
 }
 
 /// When this phone started the current trip, where on the route it was,
@@ -94,6 +160,8 @@ class GroupStore {
   static const _tokenKey = 'group_token_v1';
   static const _nameKey = 'group_name_v1';
   static const _membershipKey = 'group_membership_v1';
+  static const _groupsKey = 'groups_v2';
+  static const _activeKey = 'active_group_v2';
   static const _statusKey = 'group_status_v1';
   static const _tripKey = 'trip_start_v1';
   static const _pendingKey = 'group_pending_report_v1';
@@ -119,20 +187,77 @@ class GroupStore {
     await prefs.setString(_nameKey, name);
   }
 
+  /// All groups of this phone.
+  Future<List<Membership>> groups() async {
+    final prefs = await SharedPreferences.getInstance();
+    await _migrate(prefs);
+    return _readGroups(prefs);
+  }
+
+  /// The open group, or null.
   Future<Membership?> membership() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_membershipKey);
-    if (raw == null) return null;
+    await _migrate(prefs);
+    final code = prefs.getString(_activeKey);
+    if (code == null) return null;
+    return _readGroups(prefs).where((g) => g.code == code).firstOrNull;
+  }
+
+  /// Adds or updates [m] in the list. Does not change which group is open.
+  Future<void> saveMembership(Membership m) async {
+    final prefs = await SharedPreferences.getInstance();
+    await _migrate(prefs);
+    final list = _readGroups(prefs);
+    final i = list.indexWhere((g) => g.code == m.code);
+    if (i < 0) {
+      list.add(m);
+    } else {
+      list[i] = m;
+    }
+    await _writeGroups(prefs, list);
+  }
+
+  /// Opens the group with [code], or closes the open one (null). Live data
+  /// of the previous group is dropped.
+  Future<void> setActive(String? code) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_activeKey) == code) return;
+    if (code == null) {
+      await prefs.remove(_activeKey);
+    } else {
+      await prefs.setString(_activeKey, code);
+    }
+    await prefs.remove(_statusKey);
+    await prefs.remove(_pendingKey);
+  }
+
+  List<Membership> _readGroups(SharedPreferences prefs) {
+    final raw = prefs.getString(_groupsKey);
+    if (raw == null) return [];
     try {
-      return Membership.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      return [for (final j in jsonDecode(raw) as List) Membership.fromJson(j as Map<String, dynamic>)];
     } on Object {
-      return null;
+      return [];
     }
   }
 
-  Future<void> saveMembership(Membership m) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_membershipKey, jsonEncode(m.toJson()));
+  Future<void> _writeGroups(SharedPreferences prefs, List<Membership> list) =>
+      prefs.setString(_groupsKey, jsonEncode([for (final g in list) g.toJson()]));
+
+  /// The first version kept a single group.
+  Future<void> _migrate(SharedPreferences prefs) async {
+    final raw = prefs.getString(_membershipKey);
+    if (raw == null) return;
+    try {
+      final m = Membership.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      final list = _readGroups(prefs)..removeWhere((g) => g.code == m.code);
+      list.add(m);
+      await _writeGroups(prefs, list);
+      await prefs.setString(_activeKey, m.code);
+    } on Object {
+      // Unreadable: drop it.
+    }
+    await prefs.remove(_membershipKey);
   }
 
   Future<GroupStatus?> lastStatus() async {
@@ -171,11 +296,16 @@ class GroupStore {
     }
   }
 
-  Future<void> leaveGroup() async {
+  /// Removes the group with [code] from this phone.
+  Future<void> leaveGroup(String code) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_membershipKey);
-    await prefs.remove(_statusKey);
-    await prefs.remove(_pendingKey);
+    await _migrate(prefs);
+    await _writeGroups(prefs, _readGroups(prefs)..removeWhere((g) => g.code == code));
+    if (prefs.getString(_activeKey) == code) {
+      await prefs.remove(_activeKey);
+      await prefs.remove(_statusKey);
+      await prefs.remove(_pendingKey);
+    }
   }
 
   /// The current trip's start, or null if none or it is from an old trip.
