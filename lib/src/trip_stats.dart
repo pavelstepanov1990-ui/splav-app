@@ -92,7 +92,14 @@ String formatClock(DateTime t) {
 /// One line about how a member is doing, for the group list.
 String memberSummary(MemberStatus m, DateTime now, double plannedSpeedKmh) {
   final at = m.positionAt;
-  if (at == null || m.remainingM == null) return 'ещё не стартовал';
+  if (at == null || (m.remainingM == null && m.alongM == null)) return 'ещё не стартовал';
+  if (m.remainingM == null) {
+    // A trip with no finish: how far they have paddled.
+    return [
+      'пройдено ${formatKm(m.alongM!)}',
+      if (m.avgSpeedKmh != null) '${m.avgSpeedKmh!.toStringAsFixed(1).replaceAll('.', ',')} км/ч',
+    ].join(' · ');
+  }
   final remaining = estimatedRemainingM(m, now) ?? m.remainingM!;
   final speed = m.avgSpeedKmh ?? plannedSpeedKmh;
   final eta = now.add(timeFor(remaining, speed));
