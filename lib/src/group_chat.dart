@@ -1,11 +1,82 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'group_api.dart';
 import 'group_store.dart';
+
+enum MediaKind { photo, video }
+
+/// A photo or video attached to a chat message.
+class ChatMedia {
+  ChatMedia({
+    required this.kind,
+    this.path,
+    this.fileName,
+    this.bytes,
+    this.durationMs,
+    this.uploaded = false,
+  });
+
+  final MediaKind kind;
+
+  /// Where it is on the server ("CODE/random.jpg"); null until a ticket.
+  String? path;
+
+  /// The copy on this phone (in the chat media folder), for own messages.
+  final String? fileName;
+  final int? bytes;
+  final int? durationMs;
+
+  /// The file is on the server; only the message is left to send.
+  bool uploaded;
+
+  String get ext {
+    final source = fileName ?? path ?? '';
+    final dot = source.lastIndexOf('.');
+    final e = dot < 0 ? '' : source.substring(dot + 1).toLowerCase();
+    if (e.isNotEmpty) return e;
+    return kind == MediaKind.video ? 'mp4' : 'jpg';
+  }
+
+  String get contentType => switch (ext) {
+        'png' => 'image/png',
+        'heic' => 'image/heic',
+        'mov' => 'video/quicktime',
+        'mp4' => 'video/mp4',
+        _ => 'image/jpeg',
+      };
+
+  /// What the server gets with the message.
+  Map<String, dynamic> toServer() => {
+        'path': path,
+        'kind': kind.name,
+        'bytes': ?bytes,
+        'duration_ms': ?durationMs,
+      };
+
+  Map<String, dynamic> toJson() => {
+        ...toServer(),
+        'file': fileName,
+        'uploaded': uploaded,
+      };
+
+  static ChatMedia? fromJson(Object? j) {
+    if (j is! Map<String, dynamic>) return null;
+    return ChatMedia(
+      kind: j['kind'] == 'video' ? MediaKind.video : MediaKind.photo,
+      path: j['path'] as String?,
+      fileName: j['file'] as String?,
+      bytes: (j['bytes'] as num?)?.toInt(),
+      durationMs: (j['duration_ms'] as num?)?.toInt(),
+      uploaded: j['uploaded'] as bool? ?? false,
+    );
+  }
+}
 
 /// One message in a group chat.
 class ChatMessage {
@@ -16,7 +87,10 @@ class ChatMessage {
     required this.body,
     required this.writtenAt,
     this.id,
+    this.media,
   });
+
+  final ChatMedia? media;
 
   /// Server number; null while the message waits to be sent.
   final int? id;
@@ -39,7 +113,31 @@ class ChatMessage {
         name: j['name'] as String? ?? '',
         body: j['body'] as String,
         writtenAt: DateTime.tryParse((j['written_at'] ?? j['created_at'] ?? '') as String) ?? DateTime.now(),
+        media: ChatMedia.fromJson(j['media']),
       );
+
+  /// The server's copy of a message this phone sent: keeps the local file.
+  ChatMessage withLocalFileOf(ChatMessage sent) {
+    final mine = sent.media?.fileName;
+    final m = media;
+    if (mine == null || m == null) return this;
+    return ChatMessage(
+      id: id,
+      clientId: clientId,
+      memberId: memberId,
+      name: name,
+      body: body,
+      writtenAt: writtenAt,
+      media: ChatMedia(
+        kind: m.kind,
+        path: m.path,
+        fileName: mine,
+        bytes: m.bytes,
+        durationMs: m.durationMs,
+        uploaded: true,
+      ),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -48,6 +146,7 @@ class ChatMessage {
         'name': name,
         'body': body,
         'written_at': writtenAt.toUtc().toIso8601String(),
+        'media': media?.toJson(),
       };
 }
 
@@ -75,9 +174,11 @@ class ChatState {
   /// Adds messages from the server, drops their copies from the outbox.
   void addReceived(List<ChatMessage> messages) {
     final known = {for (final m in received) m.id};
+    final local = {for (final m in outbox) m.clientId: m};
     for (final m in messages) {
       if (m.id == null || known.contains(m.id)) continue;
-      received.add(m);
+      final own = local[m.clientId];
+      received.add(own == null ? m : m.withLocalFileOf(own));
       known.add(m.id);
     }
     received.sort((a, b) => a.id!.compareTo(b.id!));
@@ -102,9 +203,43 @@ class ChatState {
 /// Group chat for the open group. Messages written without a signal wait on
 /// the phone and go out on the next sync; nothing is lost on a restart.
 class GroupChat extends ChangeNotifier {
-  GroupChat(this._api);
+  GroupChat(this._api, {Future<Directory> Function()? mediaDir}) : _mediaDirFn = mediaDir ?? _defaultMediaDir;
 
   final GroupApi _api;
+  final Future<Directory> Function() _mediaDirFn;
+
+  /// Photos are cut to this size and quality when picked (~200–400 KB).
+  static const photoMaxSide = 1600.0;
+  static const photoQuality = 70;
+
+  /// Videos must fit these limits: the free server keeps 1 GB in all.
+  static const videoMaxDuration = Duration(seconds: 30);
+  static const maxFileBytes = 25 * 1024 * 1024;
+
+  static Future<Directory> _defaultMediaDir() async {
+    final docs = await getApplicationDocumentsDirectory();
+    return Directory('${docs.path}/chat_media');
+  }
+
+  Directory? _mediaDir;
+
+  /// The folder with photos and videos this phone sent.
+  Future<Directory> mediaDir() async {
+    final d = _mediaDir ??= await _mediaDirFn();
+    if (!await d.exists()) await d.create(recursive: true);
+    return d;
+  }
+
+  /// The file on this phone for [m], if there is one.
+  Future<File?> localFile(ChatMedia m) async {
+    final name = m.fileName;
+    if (name == null) return null;
+    final f = File('${(await mediaDir()).path}/$name');
+    return await f.exists() ? f : null;
+  }
+
+  /// Link to the server copy.
+  String? mediaUrl(ChatMedia m) => m.path == null ? null : _api.mediaUrl(m.path!);
   String? _code;
   Identity? _me;
   ChatState _state = ChatState();
@@ -169,9 +304,52 @@ class GroupChat extends ChangeNotifier {
     await sync();
   }
 
+  /// Puts a photo or video in the outbox and tries to send it right away.
+  /// The file is copied into the app, so it survives a restart. Returns an
+  /// error text if the file does not fit, otherwise null.
+  Future<String?> sendMedia(File file, MediaKind kind, {Duration? duration, String caption = ''}) async {
+    final me = _me;
+    if (_code == null || me == null) return null;
+    final size = await file.length();
+    if (size > maxFileBytes) {
+      return 'Файл ${(size / 1024 / 1024).toStringAsFixed(0)} МБ, можно до 25 МБ. Сними видео покороче.';
+    }
+    if (kind == MediaKind.video && duration != null && duration > videoMaxDuration + const Duration(seconds: 1)) {
+      return 'Видео ${duration.inSeconds} с, можно до ${videoMaxDuration.inSeconds} с.';
+    }
+    final clientId = _newClientId();
+    final dot = file.path.lastIndexOf('.');
+    var ext = dot < 0 ? '' : file.path.substring(dot + 1).toLowerCase();
+    if (!const {'jpg', 'jpeg', 'png', 'heic', 'mp4', 'mov'}.contains(ext)) {
+      ext = kind == MediaKind.video ? 'mp4' : 'jpg';
+    }
+    final name = '$clientId.$ext';
+    await file.copy('${(await mediaDir()).path}/$name');
+    _state.outbox.add(ChatMessage(
+      clientId: clientId,
+      memberId: me.memberId,
+      name: me.name,
+      body: caption.trim(),
+      writtenAt: DateTime.now(),
+      media: ChatMedia(kind: kind, fileName: name, bytes: size, durationMs: duration?.inMilliseconds),
+    ));
+    await _save();
+    notifyListeners();
+    await sync();
+    return null;
+  }
+
   /// Removes a message that has not gone out yet.
   Future<void> cancel(ChatMessage m) async {
     _state.outbox.removeWhere((x) => x.clientId == m.clientId);
+    final media = m.media;
+    if (media != null) {
+      try {
+        await (await localFile(media))?.delete();
+      } on Object {
+        // Already gone.
+      }
+    }
     await _save();
     notifyListeners();
   }
@@ -193,7 +371,28 @@ class GroupChat extends ChangeNotifier {
     _syncing = true;
     try {
       for (final m in List.of(_state.outbox)) {
-        final sent = await _api.sendMessage(code, me.memberId, me.token, m.clientId, m.body, m.writtenAt);
+        final media = m.media;
+        if (media != null) {
+          if (media.path == null) {
+            media.path = await _api.mediaTicket(code, me.memberId, me.token, media.ext);
+            await _save();
+          }
+          if (!media.uploaded) {
+            final file = await localFile(media);
+            if (file == null) {
+              // The file is gone from the phone: nothing to send.
+              _state.outbox.removeWhere((x) => x.clientId == m.clientId);
+              await _save();
+              continue;
+            }
+            await _api.uploadMedia(media.path!, await file.readAsBytes(), media.contentType);
+            media.uploaded = true;
+            await _save();
+            notifyListeners();
+          }
+        }
+        final sent = await _api.sendMessage(code, me.memberId, me.token, m.clientId, m.body, m.writtenAt,
+            media: media?.toServer());
         if (_code != code) return false;
         _state.addReceived([ChatMessage.fromJson(sent)]);
         await _save();

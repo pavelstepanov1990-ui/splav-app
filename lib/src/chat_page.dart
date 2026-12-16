@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'group_chat.dart';
+import 'media_view.dart';
 import 'trip_stats.dart';
 
 /// The chat screen of the open group.
@@ -55,6 +58,82 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  final _picker = ImagePicker();
+  bool _attaching = false;
+
+  Future<void> _attach() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_camera),
+              title: const Text('Снять фото'),
+              onTap: () => Navigator.pop(ctx, 'photo_camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library),
+              title: const Text('Фото из галереи'),
+              onTap: () => Navigator.pop(ctx, 'photo_gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam),
+              title: Text('Снять видео (до ${GroupChat.videoMaxDuration.inSeconds} с)'),
+              onTap: () => Navigator.pop(ctx, 'video_camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.video_library),
+              title: Text('Видео из галереи (до ${GroupChat.videoMaxDuration.inSeconds} с, до 25 МБ)'),
+              onTap: () => Navigator.pop(ctx, 'video_gallery'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null) return;
+    final source = choice.endsWith('camera') ? ImageSource.camera : ImageSource.gallery;
+    setState(() => _attaching = true);
+    try {
+      String? error;
+      if (choice.startsWith('photo')) {
+        final x = await _picker.pickImage(
+          source: source,
+          maxWidth: GroupChat.photoMaxSide,
+          maxHeight: GroupChat.photoMaxSide,
+          imageQuality: GroupChat.photoQuality,
+          requestFullMetadata: false,
+        );
+        if (x == null) return;
+        error = await widget.chat.sendMedia(File(x.path), MediaKind.photo, caption: _takeCaption());
+      } else {
+        final x = await _picker.pickVideo(source: source, maxDuration: GroupChat.videoMaxDuration);
+        if (x == null) return;
+        final file = File(x.path);
+        final duration = await videoDuration(file);
+        error = await widget.chat.sendMedia(file, MediaKind.video, duration: duration, caption: _takeCaption());
+      }
+      if (error != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      }
+    } on Object catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Не получилось: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _attaching = false);
+    }
+  }
+
+  /// Text typed before attaching goes as the caption.
+  String _takeCaption() {
+    final t = _text.text;
+    _text.clear();
+    return t;
+  }
+
   Future<void> _send() async {
     final text = _text.text;
     if (text.trim().isEmpty) return;
@@ -85,8 +164,9 @@ class _ChatPageState extends State<ChatPage> {
                   ? const Center(
                       child: Padding(
                         padding: EdgeInsets.all(24),
-                        child: Text('Сообщений пока нет. Без сети сообщение подождёт '
-                            'в телефоне и уйдёт, когда появится связь.', textAlign: TextAlign.center),
+                        child: Text('Сообщений пока нет. Можно писать, слать фото и короткие видео. '
+                            'Без сети всё подождёт в телефоне и уйдёт, когда появится связь.',
+                            textAlign: TextAlign.center),
                       ),
                     )
                   : ListView.builder(
@@ -97,7 +177,7 @@ class _ChatPageState extends State<ChatPage> {
                         final m = messages[i];
                         final mine = m.memberId == chat.myId;
                         final when = m.pending
-                            ? 'ждёт сети'
+                            ? (m.media != null && !m.media!.uploaded ? 'ждёт сети, файл не отправлен' : 'ждёт сети')
                             : '${formatClock(m.writtenAt)}${_dayNote(m.writtenAt)}';
                         return Align(
                           alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -115,7 +195,12 @@ class _ChatPageState extends State<ChatPage> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   if (!mine) Text(m.name, style: t.labelMedium?.copyWith(color: scheme.primary)),
-                                  Text(m.body, style: t.bodyLarge),
+                                  if (m.media != null)
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 4),
+                                      child: ChatMediaTile(chat: chat, media: m.media!),
+                                    ),
+                                  if (m.body.isNotEmpty) Text(m.body, style: t.bodyLarge),
                                   Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
@@ -136,6 +221,12 @@ class _ChatPageState extends State<ChatPage> {
               padding: const EdgeInsets.fromLTRB(12, 4, 8, 8),
               child: Row(
                 children: [
+                  _attaching
+                      ? const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                        )
+                      : IconButton(icon: const Icon(Icons.attach_file), tooltip: 'Фото или видео', onPressed: _attach),
                   Expanded(
                     child: TextField(
                       controller: _text,
