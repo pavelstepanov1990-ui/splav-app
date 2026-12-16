@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' show Point;
 
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import 'src/brouter.dart';
 import 'src/geo.dart';
 import 'src/group_api.dart';
 import 'src/group_store.dart';
+import 'src/power_settings.dart';
 import 'src/route_store.dart';
 import 'src/trip_stats.dart';
 
@@ -59,7 +61,7 @@ class RiverMapPage extends StatefulWidget {
   State<RiverMapPage> createState() => _RiverMapPageState();
 }
 
-class _RiverMapPageState extends State<RiverMapPage> {
+class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver {
   final _router = BRouterClient();
   final _store = RouteStore();
 
@@ -98,6 +100,9 @@ class _RiverMapPageState extends State<RiverMapPage> {
   bool _syncing = false;
   List<Circle> _memberCircles = [];
   Timer? _ticker;
+  DateTime? _lastSyncAt;
+  bool _onScreen = true;
+  PowerSettings _power = const PowerSettings();
 
   bool get _isLeader => _group != null && _me != null && _group!.leaderId == _me!.memberId;
   bool get _isFollower => _group != null && !_isLeader;
@@ -105,16 +110,32 @@ class _RiverMapPageState extends State<RiverMapPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _restore();
     _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
       if (!mounted) return;
-      setState(() {}); // Refresh elapsed time and "N min ago".
-      _syncGroup();
+      if (_onScreen) setState(() {}); // Refresh elapsed time and "N min ago".
+      if (_power.shouldSync(now: DateTime.now(), lastSync: _lastSyncAt, appOnScreen: _onScreen)) {
+        _syncGroup();
+      }
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final onScreen = state == AppLifecycleState.resumed;
+    if (onScreen == _onScreen) return;
+    _onScreen = onScreen;
+    if (onScreen) {
+      // Opening the app always brings the group up to date.
+      setState(() {});
+      _syncGroup();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker?.cancel();
     _gps?.cancel();
     WakelockPlus.disable();
@@ -122,6 +143,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
   }
 
   Future<void> _restore() async {
+    _power = await PowerSettings.load();
     final me = await _groupStore.identity();
     final group = await _groupStore.membership();
     final status = group == null ? null : await _groupStore.lastStatus();
@@ -395,18 +417,13 @@ class _RiverMapPageState extends State<RiverMapPage> {
   Future<void> _startNavigation() async {
     final route = _route;
     if (route == null || !await _ensureLocationPermission()) return;
-    await WakelockPlus.enable();
+    if (_power.keepScreenOn) await WakelockPlus.enable();
     _tripStart ??= await _groupStore.tripStart();
     setState(() {
       _mode = Mode.navigating;
       _error = null;
     });
-    _gps = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.best,
-        distanceFilter: 10,
-      ),
-    ).listen((pos) {
+    _gps = Geolocator.getPositionStream(locationSettings: _locationSettings()).listen((pos) {
       final here = GeoPoint(pos.latitude, pos.longitude);
       final progress = route.progressOf(here);
       final now = DateTime.now();
@@ -430,6 +447,128 @@ class _RiverMapPageState extends State<RiverMapPage> {
     }, onError: (Object e) {
       setState(() => _error = 'GPS: $e');
     });
+  }
+
+  LocationSettings _locationSettings() {
+    final distance = _power.distanceFilterM;
+    const accuracy = LocationAccuracy.best;
+    if (Platform.isIOS) {
+      return AppleSettings(
+        accuracy: accuracy,
+        distanceFilter: distance,
+        activityType: ActivityType.otherNavigation,
+        pauseLocationUpdatesAutomatically: false,
+        allowBackgroundLocationUpdates: _power.gpsInBackground,
+        showBackgroundLocationIndicator: _power.gpsInBackground,
+      );
+    }
+    if (Platform.isAndroid) {
+      return AndroidSettings(
+        accuracy: accuracy,
+        distanceFilter: distance,
+        foregroundNotificationConfig: _power.gpsInBackground
+            ? const ForegroundNotificationConfig(
+                notificationTitle: 'Сплав: навигатор',
+                notificationText: 'Считаю км до финиша',
+                enableWakeLock: true,
+                setOngoing: true,
+              )
+            : null,
+      );
+    }
+    return LocationSettings(accuracy: accuracy, distanceFilter: distance);
+  }
+
+  Future<void> _setPower(PowerSettings p) async {
+    final gpsChanged =
+        p.gpsInBackground != _power.gpsInBackground || p.preciseGps != _power.preciseGps;
+    setState(() => _power = p);
+    await p.save();
+    if (_mode != Mode.navigating) return;
+    if (p.keepScreenOn) {
+      await WakelockPlus.enable();
+    } else {
+      await WakelockPlus.disable();
+    }
+    if (gpsChanged) {
+      await _stopNavigation();
+      await _startNavigation();
+    }
+  }
+
+  void _openPowerSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setSheet) {
+        Future<void> change(PowerSettings p) async {
+          await _setPower(p);
+          setSheet(() {});
+        }
+
+        final p = _power;
+        final t = Theme.of(ctx).textTheme;
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('Экономия батареи', style: t.titleLarge),
+                const SizedBox(height: 4),
+                const Text('Больше всего батареи тратит экран, потом GPS. Интернет раз в несколько минут почти не тратит.'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Не гасить экран в навигаторе'),
+                  subtitle: const Text('Удобно смотреть, но разряжает быстрее всего'),
+                  value: p.keepScreenOn,
+                  onChanged: (v) => change(p.copyWith(keepScreenOn: v)),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('GPS при погашенном экране'),
+                  subtitle: Text(p.gpsInBackground
+                      ? 'Км, время на ходу и точка для группы считаются всё время'
+                      : 'GPS работает, только когда приложение открыто. Пока телефон в кармане, км не считаются, при открытии всё догонит'),
+                  value: p.gpsInBackground,
+                  onChanged: (v) => change(p.copyWith(gpsInBackground: v)),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Точный GPS'),
+                  subtitle: Text(p.preciseGps ? 'Точка каждые 10 м' : 'Точка каждые 50 м, чуть экономнее'),
+                  value: p.preciseGps,
+                  onChanged: (v) => change(p.copyWith(preciseGps: v)),
+                ),
+                const SizedBox(height: 8),
+                Text('Связь с группой', style: t.titleMedium),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    for (final e in SyncEvery.values)
+                      ChoiceChip(
+                        label: Text(e.label),
+                        selected: p.syncEvery == e,
+                        onSelected: (_) => change(p.copyWith(syncEvery: e)),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  p.syncEvery.interval == null
+                      ? 'Точка уходит группе и обновляются другие, только пока приложение открыто.'
+                      : 'Отправлять свою точку и получать точки группы ${p.syncEvery == SyncEvery.halfMinute ? 'каждые 30 секунд' : 'раз в ${p.syncEvery.label}'}. При открытии приложения обновится сразу.',
+                  style: t.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
+    );
   }
 
   Future<void> _stopNavigation() async {
@@ -471,6 +610,7 @@ class _RiverMapPageState extends State<RiverMapPage> {
     final me = _me;
     if (group == null || me == null || _syncing || !_groupApi.isConfigured) return;
     _syncing = true;
+    _lastSyncAt = DateTime.now();
     try {
       if (_leaderRouteDirty && _isLeader) {
         final saved = _currentSavedRoute();
@@ -1157,6 +1297,14 @@ class _RiverMapPageState extends State<RiverMapPage> {
                 ),
               ],
             ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                icon: const Icon(Icons.battery_saver),
+                label: const Text('Экономия батареи'),
+                onPressed: _openPowerSheet,
+              ),
+            ),
           ],
         ),
       ),
@@ -1279,7 +1427,17 @@ class _RiverMapPageState extends State<RiverMapPage> {
               Text('Точность GPS ±${_gpsAccuracyM!.round()} м',
                   style: Theme.of(context).textTheme.bodySmall),
             const SizedBox(height: 8),
-            OutlinedButton(onPressed: _stopNavigation, child: const Text('Завершить')),
+            Row(
+              children: [
+                OutlinedButton(onPressed: _stopNavigation, child: const Text('Завершить')),
+                const Spacer(),
+                TextButton.icon(
+                  icon: const Icon(Icons.battery_saver),
+                  label: const Text('Батарея'),
+                  onPressed: _openPowerSheet,
+                ),
+              ],
+            ),
           ],
         ),
       ),

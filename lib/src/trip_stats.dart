@@ -24,11 +24,10 @@ double? averageSpeedKmh({
 /// Slower than this along the route counts as a stop (lunch, shore, toilet).
 const double kStopSpeedKmh = 0.8;
 
-/// A gap between GPS fixes longer than this is a stop, whatever the distance:
-/// the phone was off or out of GPS, so the speed in between is unknown.
-const Duration kMaxMovingGap = Duration(minutes: 10);
-
 /// How much of the time between two GPS fixes was spent moving.
+///
+/// A long gap (GPS only while the app is open) counts as moving when the
+/// boat covered the distance at paddling speed, and as a stop otherwise.
 Duration movingPart({
   required double fromAlongM,
   required DateTime fromAt,
@@ -36,7 +35,7 @@ Duration movingPart({
   required DateTime toAt,
 }) {
   final dt = toAt.difference(fromAt);
-  if (dt <= Duration.zero || dt > kMaxMovingGap) return Duration.zero;
+  if (dt <= Duration.zero) return Duration.zero;
   final kmh = (toAlongM - fromAlongM) / 1000.0 / (dt.inMilliseconds / 3600000.0);
   return kmh >= kStopSpeedKmh ? dt : Duration.zero;
 }
