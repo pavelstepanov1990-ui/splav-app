@@ -221,6 +221,32 @@ void main() {
       expect(r.warning, allOf(contains('8,7 км по каналу'), contains('9,7 км против течения')));
     });
 
+    test('crosses a lake to the shore in a straight line and says so', () {
+      final r = BRouterClient.parseResult(_lake);
+      expect(r.straightM, 1850);
+      expect(r.canalM, 0);
+      expect(r.warning, contains('1,9 км по прямой'));
+      expect(brouterProfile(WaterMode.riverOnly), contains('add_beeline = true'));
+    });
+
+    test('a point far from any river is refused, not joined by a long line', () async {
+      final far = _lake.replaceAll('"1850"', '"26000"');
+      final client = BRouterClient(client: MockClient((req) async => server(route: (_) => http.Response(far, 200))(req)));
+      await expectLater(
+        client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]),
+        throwsA(isA<BRouterException>().having((e) => e.message, 'message', contains('26,0 км от ближайшей реки'))),
+      );
+    });
+
+    test('explains a river broken on the map', () async {
+      final client = BRouterClient(client: MockClient((req) async =>
+          server(route: (_) => http.Response('target island detected for section 1', 400))(req)));
+      await expectLater(
+        client.route([const GeoPoint(54, 27), const GeoPoint(54, 27.1)]),
+        throwsA(isA<BRouterException>().having((e) => e.message, 'message', contains('река прерывается'))),
+      );
+    });
+
     test('the river-only profile forbids canals, the other only penalises them', () {
       expect(brouterProfile(WaterMode.riverOnly), contains('waterway=canal 100000'));
       expect(brouterProfile(WaterMode.withCanals), contains('waterway=canal 40'));
@@ -247,4 +273,12 @@ const _lyubcha = '{"type":"FeatureCollection","features":[{"type":"Feature","pro
     '["26180820","53682730","131","83430","1000","0","0","0","0","waterway=river","","0","0"],'
     '["26077955","53701132","130","9711","1000","0","0","0","0","reversedirection=yes waterway=river","","0","0"],'
     '["26076636","53751192","129","8727","1000","0","0","0","0","waterway=canal","","0","0"]]},'
+    '"geometry":{"type":"LineString","coordinates":[[26.74,53.47],[26.07,53.75]]}}]}';
+
+// A river ending in a lake, finish on the far shore.
+const _lake = '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{'
+    '"track-length":"21850","messages":['
+    '["Longitude","Latitude","Elevation","Distance","CostPerKm","ElevCost","TurnCost","NodeCost","InitialCost","WayTags","NodeTags","Time","Energy"],'
+    '["26180820","53682730","131","20000","1000","0","0","0","0","waterway=river","","0","0"],'
+    '["26076636","53751192","129","1850","1000","0","0","0","0","direct_segment=2","","0","0"]]},'
     '"geometry":{"type":"LineString","coordinates":[[26.74,53.47],[26.07,53.75]]}}]}';
