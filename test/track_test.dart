@@ -51,7 +51,7 @@ void main() {
         waypoints: [const GeoPoint(54.0, 27.0)],
         line: const [],
         speedKmh: 4,
-        createdAt: DateTime(2026, 12, 16, 12),
+        createdAt: DateTime(DateTime.now().year, 12, 16, 12),
       ));
       final back = (await store.all()).single;
       expect(back.id, saved.id);
@@ -79,7 +79,7 @@ void main() {
       expect(back.isOpenEnded, isFalse);
       expect(back.movingSeconds, 3 * 3600);
       expect(back.tripStartedAt, DateTime(2027, 1, 10, 9).toUtc());
-      expect(back.title, 'Трек 1,1 км · 10.01');
+      expect(back.title, startsWith('Трек 1,1 км · 10.01'));
       // The cloud copy keeps it a track.
       expect(SavedRoute.fromJson(back.toCloudJson()).recorded, isTrue);
       // Renaming keeps it a track.

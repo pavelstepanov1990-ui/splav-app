@@ -19,6 +19,7 @@ class AccountPage extends StatefulWidget {
     required this.syncNow,
     required this.lastSync,
     required this.onSignedOut,
+    this.onOpenScratchMap,
     ProfileApi? profiles,
   }) : profiles = profiles ?? ProfileApi();
 
@@ -35,6 +36,9 @@ class AccountPage extends StatefulWidget {
   final Future<String?> Function() syncNow;
   final DateTime? Function() lastSync;
   final Future<void> Function() onSignedOut;
+
+  /// Opens "Карта сплавов" (all rivers paddled).
+  final VoidCallback? onOpenScratchMap;
 
   @override
   State<AccountPage> createState() => _AccountPageState();
@@ -287,6 +291,18 @@ class _AccountPageState extends State<AccountPage> {
         label: const Text('Профиль: фото и о себе'),
         onPressed: _openProfile,
       ),
+      if (widget.onOpenScratchMap != null)
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.map_outlined),
+          title: const Text('Карта сплавов'),
+          subtitle: const Text('Все реки, где ты прошёл, за все годы'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () {
+            Navigator.of(context).pop();
+            widget.onOpenScratchMap!();
+          },
+        ),
       const Divider(),
       ListTile(
         contentPadding: EdgeInsets.zero,

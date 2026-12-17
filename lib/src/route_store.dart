@@ -22,6 +22,7 @@ class SavedRoute {
     this.tripStartedAt,
     this.tripFinishedAt,
     this.movingSeconds,
+    this.fromPlan = false,
   })  : createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? createdAt ?? DateTime.now();
 
@@ -52,6 +53,10 @@ class SavedRoute {
   final DateTime? tripFinishedAt;
   final int? movingSeconds;
 
+  /// A trip paddled without recording: a planned route the user marked as
+  /// paddled on a date (for trips from past years). Its line is the plan.
+  final bool fromPlan;
+
   bool get hasOfflineMap => offlineRegionId != null;
 
   /// A plan with only a start: paddle until tired, no finish.
@@ -66,7 +71,7 @@ class SavedRoute {
   String get title => (name != null && name!.trim().isNotEmpty)
       ? name!
       : recorded
-          ? 'Трек ${formatKm(lengthM)} · ${_day(tripStartedAt ?? createdAt)}'
+          ? '${fromPlan ? 'Сплав' : 'Трек'} ${formatKm(lengthM)} · ${_day(tripStartedAt ?? createdAt)}'
           : isOpenEnded
               ? 'Старт без финиша · ${_day(createdAt)}'
               : defaultName(lengthM, createdAt);
@@ -75,8 +80,23 @@ class SavedRoute {
 
   static String _day(DateTime at) {
     final d = at.toLocal();
-    return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
+    return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}'
+        '${d.year == DateTime.now().year ? '' : '.${d.year}'}';
   }
+
+  /// This plan, as a trip paddled on [day] (for the map of rafted rivers).
+  /// A new entry: the plan itself stays as it is.
+  SavedRoute markedPaddled(DateTime day) => SavedRoute(
+        waypoints: waypoints,
+        line: line,
+        speedKmh: speedKmh,
+        name: (name != null && name!.trim().isNotEmpty) ? name : null,
+        allowCanals: allowCanals,
+        recorded: true,
+        fromPlan: true,
+        tripStartedAt: day,
+        tripFinishedAt: day,
+      );
 
   SavedRoute copyWith({
     String? id,
@@ -100,6 +120,7 @@ class SavedRoute {
         tripStartedAt: tripStartedAt,
         tripFinishedAt: tripFinishedAt,
         movingSeconds: movingSeconds,
+        fromPlan: fromPlan,
       );
 
   /// The part other phones need (used for group trips).
@@ -122,6 +143,7 @@ class SavedRoute {
         if (tripStartedAt != null) 'tripStartedAt': tripStartedAt!.toUtc().toIso8601String(),
         if (tripFinishedAt != null) 'tripFinishedAt': tripFinishedAt!.toUtc().toIso8601String(),
         if (movingSeconds != null) 'movingSeconds': movingSeconds,
+        if (fromPlan) 'fromPlan': true,
       };
 
   /// What goes to the cloud: everything except things that only make sense
@@ -148,6 +170,7 @@ class SavedRoute {
         tripFinishedAt:
             json['tripFinishedAt'] is String ? DateTime.tryParse(json['tripFinishedAt'] as String) : null,
         movingSeconds: (json['movingSeconds'] as num?)?.toInt(),
+        fromPlan: json['fromPlan'] == true,
       );
 }
 
