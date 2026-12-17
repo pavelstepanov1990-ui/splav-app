@@ -21,6 +21,7 @@ import 'src/power_settings.dart';
 import 'src/profile.dart';
 import 'src/route_store.dart';
 import 'src/route_sync.dart';
+import 'src/scratch_map_page.dart';
 import 'src/social_sign_in.dart';
 import 'src/track.dart';
 import 'src/trip_stats.dart';
@@ -274,6 +275,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
         syncNow: _syncRoutes,
         lastSync: () => _lastRouteSync,
         onSignedOut: () async => _lastRouteSync = null,
+        onOpenScratchMap: _openScratchMap,
       ),
     ));
     if (mounted) setState(() {});
@@ -1854,6 +1856,45 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
     if (mounted && _saved?.id == r.id) setState(() => _saved = renamed);
   }
 
+  /// "Карта сплавов": all rivers paddled, over the years.
+  Future<void> _openScratchMap() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ScratchMapPage(
+        styleString: kMapStyle,
+        store: _store,
+        onOpenTrip: _openRoute,
+      ),
+    ));
+  }
+
+  /// Puts a planned route on the map of rafted rivers as paddled on a date
+  /// the user picks (for trips made before the app, or without recording).
+  Future<void> _markPaddled(SavedRoute r) async {
+    final now = DateTime.now();
+    final day = await showDatePicker(
+      context: context,
+      helpText: 'Когда ты прошёл этот маршрут?',
+      initialDate: now,
+      firstDate: DateTime(1970),
+      lastDate: now,
+    );
+    if (day == null) return;
+    final current = await _store.load();
+    await _store.save(r.markedPaddled(DateTime(day.year, day.month, day.day, 12)));
+    // save() opens the new entry; keep what was open.
+    if (current != null) {
+      await _store.select(current.id!);
+    } else {
+      await _store.clear();
+    }
+    _routesChanged();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text('${formatKm(r.lengthM)} добавлены на карту сплавов (${formatTripDay(day)})'),
+      action: SnackBarAction(label: 'Открыть', onPressed: _openScratchMap),
+    ));
+  }
+
   Future<void> _deleteRoute(SavedRoute r) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -1914,8 +1955,20 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                    child: Text('Мои маршруты', style: Theme.of(ctx).textTheme.titleLarge),
+                    padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
+                    child: Row(
+                      children: [
+                        Expanded(child: Text('Мои маршруты', style: Theme.of(ctx).textTheme.titleLarge)),
+                        TextButton.icon(
+                          icon: const Icon(Icons.map_outlined),
+                          label: const Text('Карта сплавов'),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _openScratchMap();
+                          },
+                        ),
+                      ],
+                    ),
                   ),
                   if (routes.isEmpty)
                     const Padding(
@@ -1955,12 +2008,15 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
                               trailing: PopupMenuButton<String>(
                                 onSelected: (action) async {
                                   if (action == 'rename') await _renameRoute(r);
+                                  if (action == 'paddled') await _markPaddled(r);
                                   if (action == 'delete') await _deleteRoute(r);
                                   await refresh();
                                 },
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(value: 'rename', child: Text('Переименовать')),
-                                  PopupMenuItem(value: 'delete', child: Text('Удалить')),
+                                itemBuilder: (_) => [
+                                  const PopupMenuItem(value: 'rename', child: Text('Переименовать')),
+                                  if (!r.recorded && r.line.length >= 2)
+                                    const PopupMenuItem(value: 'paddled', child: Text('Я его прошёл…')),
+                                  const PopupMenuItem(value: 'delete', child: Text('Удалить')),
                                 ],
                               ),
                             ),
@@ -2348,6 +2404,7 @@ class _RiverMapPageState extends State<RiverMapPage> with WidgetsBindingObserver
 
   /// "16.12, 10:05–14:30 · на ходу 3 ч 10 мин · 4,1 км/ч" for a recorded track.
   String _trackSummary(SavedRoute r) {
+    if (r.fromPlan) return '${formatKm(r.lengthM)} · отмечен пройденным вручную';
     final from = r.tripStartedAt;
     final to = r.tripFinishedAt;
     final moving = r.movingSeconds == null ? null : Duration(seconds: r.movingSeconds!);
